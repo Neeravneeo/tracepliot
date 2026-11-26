@@ -4,7 +4,7 @@ import { createApp } from "../../apps/api/src/app";
 import { setRepository, InMemoryTracePilotRepository } from "../../apps/api/src/db";
 import { hashApiKey, signUserToken } from "../../apps/api/src/crypto";
 import { triggerIntentionalBug } from "./index";
-import { tracepilot } from "@tracepilot/sdk";
+import { tracepilot } from "@neeravgoyal/tracepilot-sdk";
 
 describe("TracePilot Full End-to-End Workflow", () => {
   let server: http.Server;

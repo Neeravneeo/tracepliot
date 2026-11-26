@@ -15,7 +15,7 @@ TracePilot unifies real-time incident diagnosis, distributed tracing, AI-driven 
                                                  ▼
 ┌──────────────────────┐         ┌───────────────────────────────┐         ┌──────────────────────┐
 │  Host Applications   │  HTTP   │      TracePilot API Server    │  Vector │   Qdrant Vector DB   │
-│  (@tracepilot/sdk)   ├────────►│     (Express + TypeScript)    ├────────►│  (1024-dim Embeddings│
+│  (@neeravgoyal/tracepilot-sdk)   ├────────►│     (Express + TypeScript)    ├────────►│  (1024-dim Embeddings│
 └──────────────────────┘         └───────┬───────────────┬───────┘         └──────────────────────┘
                                          │               │
                                          │ SQL           │ LLM / Embed
@@ -109,16 +109,16 @@ npm --prefix demo test
 
 ## 📦 SDK Installation & Usage
 
-Install the `@tracepilot/sdk` into your Node.js or Express service:
+Install the `@neeravgoyal/tracepilot-sdk` into your Node.js or Express service:
 
 ```bash
-npm install @tracepilot/sdk
+npm install @neeravgoyal/tracepilot-sdk
 ```
 
 Initialize TracePilot at your application entrypoint:
 
 ```typescript
-import { init, captureException, requestHandler, errorHandler } from '@tracepilot/sdk';
+import { init, captureException, requestHandler, errorHandler } from '@neeravgoyal/tracepilot-sdk';
 import express from 'express';
 
 const app = express();

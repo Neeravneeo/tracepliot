@@ -254,11 +254,11 @@ export async function getProjectOnboardingHandler(req: Request, res: Response): 
         projectId,
         name: project?.name || "Production App",
         sdkInstallation: {
-          npm: "npm install @tracepilot/sdk",
-          pnpm: "pnpm add @tracepilot/sdk",
-          yarn: "yarn add @tracepilot/sdk"
+          npm: "npm install @neeravgoyal/tracepilot-sdk",
+          pnpm: "pnpm add @neeravgoyal/tracepilot-sdk",
+          yarn: "yarn add @neeravgoyal/tracepilot-sdk"
         },
-        sdkSnippet: `import { init, captureException } from '@tracepilot/sdk';\n\ninit({\n  apiKey: process.env.TRACEPILOT_API_KEY,\n  serviceName: '${project?.name?.toLowerCase().replace(/\\s+/g, '-') || 'api-gateway'}',\n  environment: 'production'\n});`,
+        sdkSnippet: `import { init, captureException } from '@neeravgoyal/tracepilot-sdk';\n\ninit({\n  apiKey: process.env.TRACEPILOT_API_KEY,\n  serviceName: '${project?.name?.toLowerCase().replace(/\\s+/g, '-') || 'api-gateway'}',\n  environment: 'production'\n});`,
         ragStatus: {
           embeddingModel: "nvidia/nemotron-3.5-embed-8b:free",
           targetDimensions: 1024,

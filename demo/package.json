@@ -9,7 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@tracepilot/sdk": "*",
+    "@neeravgoyal/tracepilot-sdk": "*",
     "dotenv": "^16.4.5"
   },
   "devDependencies": {

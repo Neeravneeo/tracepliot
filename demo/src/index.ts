@@ -1,7 +1,7 @@
 import dotenv from "dotenv";
 dotenv.config();
 
-import { tracepilot } from "@tracepilot/sdk";
+import { tracepilot } from "@neeravgoyal/tracepilot-sdk";
 
 // Initialize the TracePilot SDK
 tracepilot.init({

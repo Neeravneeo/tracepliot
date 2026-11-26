@@ -1,4 +1,4 @@
-# @tracepilot/sdk
+# @neeravgoyal/tracepilot-sdk
 
 Official Node.js and TypeScript client SDK for **TracePilot** — real-time error capture, distributed request tracing, and AI-assisted debugging.
 
@@ -11,16 +11,16 @@ Official Node.js and TypeScript client SDK for **TracePilot** — real-time erro
 
 ## Installation
 ```bash
-npm install @tracepilot/sdk
+npm install @neeravgoyal/tracepilot-sdk
 # or
-pnpm add @tracepilot/sdk
+pnpm add @neeravgoyal/tracepilot-sdk
 # or
-yarn add @tracepilot/sdk
+yarn add @neeravgoyal/tracepilot-sdk
 ```
 
 ## Basic Usage
 ```typescript
-import { init, captureException, flush } from '@tracepilot/sdk';
+import { init, captureException, flush } from '@neeravgoyal/tracepilot-sdk';
 
 init({
   apiKey: process.env.TRACEPILOT_API_KEY,
@@ -42,7 +42,7 @@ try {
 
 You can also use the `tracepilot` singleton directly:
 ```typescript
-import { tracepilot } from '@tracepilot/sdk';
+import { tracepilot } from '@neeravgoyal/tracepilot-sdk';
 
 tracepilot.init({
   apiKey: process.env.TRACEPILOT_API_KEY,
@@ -54,7 +54,7 @@ tracepilot.init({
 ## Express Middleware
 ```typescript
 import express from 'express';
-import { init, requestHandler, errorHandler } from '@tracepilot/sdk';
+import { init, requestHandler, errorHandler } from '@neeravgoyal/tracepilot-sdk';
 
 const app = express();
 

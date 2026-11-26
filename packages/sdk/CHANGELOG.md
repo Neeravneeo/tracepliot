@@ -1,6 +1,6 @@
-# Changelog — @tracepilot/sdk
+# Changelog — @neeravgoyal/tracepilot-sdk
 
-All notable changes to `@tracepilot/sdk` will be documented in this file.
+All notable changes to `@neeravgoyal/tracepilot-sdk` will be documented in this file.
 
 ## [0.1.0] - 2026-11-24
 ### Added

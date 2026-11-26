@@ -3,7 +3,7 @@ import request from "supertest";
 import { createApp } from "./app";
 import { hashApiKey, signUserToken } from "./crypto";
 import { setRepository, InMemoryTracePilotRepository, getRepository } from "./db";
-import { TracePilotClient } from "@tracepilot/sdk";
+import { TracePilotClient } from "@neeravgoyal/tracepilot-sdk";
 
 describe("TracePilot Ingestion API & Persistence", () => {
   let app: ReturnType<typeof createApp>;

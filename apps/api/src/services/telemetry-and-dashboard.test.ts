@@ -367,7 +367,7 @@ describe('Part 3 — Telemetry, Dashboard, Tracing & Administration Suite', () =
       expect(onb.ragStatus.embeddingModel).toBe('nvidia/nemotron-3.5-embed-8b:free');
       expect(onb.ragStatus.targetDimensions).toBe(1024);
       expect(onb.ragStatus.diagnosisModel).toBe('nvidia/nemotron-3-ultra-550b-a55b:free');
-      expect(onb.sdkSnippet).toContain('@tracepilot/sdk');
+      expect(onb.sdkSnippet).toContain('@neeravgoyal/tracepilot-sdk');
     });
   });
 });

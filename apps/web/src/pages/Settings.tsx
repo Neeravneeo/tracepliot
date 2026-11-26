@@ -659,9 +659,9 @@ export default function Settings() {
                 margin: '0 0 12px 0'
               }}
             >
-              {selectedPkgManager === 'npm' && 'npm install @tracepilot/sdk'}
-              {selectedPkgManager === 'pnpm' && 'pnpm add @tracepilot/sdk'}
-              {selectedPkgManager === 'yarn' && 'yarn add @tracepilot/sdk'}
+              {selectedPkgManager === 'npm' && 'npm install @neeravgoyal/tracepilot-sdk'}
+              {selectedPkgManager === 'pnpm' && 'pnpm add @neeravgoyal/tracepilot-sdk'}
+              {selectedPkgManager === 'yarn' && 'yarn add @neeravgoyal/tracepilot-sdk'}
             </pre>
 
             <pre
@@ -677,7 +677,7 @@ export default function Settings() {
                 lineHeight: 1.5
               }}
             >
-{`import { init, captureException } from '@tracepilot/sdk';
+{`import { init, captureException } from '@neeravgoyal/tracepilot-sdk';
 
 // Initialize TracePilot SDK in your server ingress
 init({
