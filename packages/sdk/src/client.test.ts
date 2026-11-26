@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { TracePilotClient } from "./client";
 import { Scope } from "./scope";
+import { init, captureException, flush, requestHandler, errorHandler } from "./index";
 
 describe("TracePilotClient SDK", () => {
   const originalFetch = global.fetch;
@@ -352,5 +353,31 @@ describe("TracePilotClient SDK", () => {
     const result = await client.captureException(new Error("Retry scenario"));
     expect(result?.incidentId).toBe("inc_retry_success");
     expect(callCount).toBe(2);
+  });
+
+  it("should expose top-level helpers and tag serviceName during init", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ incidentId: "inc_top_level", status: "accepted" })
+    });
+
+    init({
+      apiKey: "tp_dev_key",
+      endpoint: "http://localhost:4000",
+      serviceName: "checkout-api",
+      autoBreadcrumbs: { console: false }
+    });
+
+    const result = await captureException(new Error("Top-level helper test"));
+    const flushed = await flush(500);
+
+    expect(flushed).toBe(true);
+    expect(result?.incidentId).toBe("inc_top_level");
+    expect(typeof requestHandler()).toBe("function");
+    expect(typeof errorHandler()).toBe("function");
+
+    const sentBody = JSON.parse((global.fetch as any).mock.calls[0][1].body);
+    expect(sentBody.tags.service).toBe("checkout-api");
   });
 });

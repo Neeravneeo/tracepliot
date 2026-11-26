@@ -28,6 +28,7 @@ export class TracePilotClient {
     const resolvedApiKey = config.apiKey || process.env.TRACEPILOT_API_KEY || "";
     const resolvedEndpoint =
       config.endpoint || process.env.TRACEPILOT_ENDPOINT || "http://localhost:4000";
+    const resolvedServiceName = config.serviceName || process.env.TRACEPILOT_SERVICE || "";
     const resolvedRelease = config.release || process.env.TRACEPILOT_RELEASE || "1.0.0";
     const resolvedEnv =
       config.environment || process.env.NODE_ENV || "development";
@@ -40,6 +41,7 @@ export class TracePilotClient {
     this.config = {
       apiKey: resolvedApiKey,
       endpoint: resolvedEndpoint,
+      serviceName: resolvedServiceName,
       release: resolvedRelease,
       environment: resolvedEnv,
       timeoutMs: resolvedTimeout,
@@ -50,6 +52,9 @@ export class TracePilotClient {
     };
 
     this.globalScope = new Scope(this.config.maxBreadcrumbs);
+    if (resolvedServiceName) {
+      this.globalScope.setTag("service", resolvedServiceName);
+    }
 
     if (!resolvedApiKey) {
       if (this.config.debug) {

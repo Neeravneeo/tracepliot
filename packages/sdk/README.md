@@ -3,11 +3,11 @@
 Official Node.js and TypeScript client SDK for **TracePilot** — real-time error capture, distributed request tracing, and AI-assisted debugging.
 
 ## Features
-- 🚀 **Zero-Crash Host Isolation**: SDK network timeouts and API errors are isolated and never crash the host process.
-- 🔄 **Automatic Retries with Backoff**: Automatically handles transient 5xx server errors with jittered backoff.
-- 📦 **Bounded Memory Buffering**: Capped in-memory breadcrumb and event buffer preventing memory leaks.
-- 🛡️ **Express Integration**: Native `requestHandler()` and `errorHandler()` middlewares.
-- ⚡ **Graceful Flush**: Supports `flush(timeoutMs)` for serverless environments and clean container shutdowns.
+- **Zero-Crash Host Isolation**: SDK network timeouts and API errors are isolated and never crash the host process.
+- **Automatic Retries with Backoff**: Handles transient 5xx and network errors with exponential backoff.
+- **Bounded Memory Buffering**: Capped in-memory breadcrumb buffer preventing memory leaks.
+- **Express Integration**: Native `requestHandler()` and `errorHandler()` middlewares.
+- **Graceful Flush**: Supports `flush(timeoutMs)` for serverless environments and clean shutdowns.
 
 ## Installation
 ```bash
@@ -20,10 +20,11 @@ yarn add @tracepilot/sdk
 
 ## Basic Usage
 ```typescript
-import { init, captureException, captureMessage } from '@tracepilot/sdk';
+import { init, captureException, flush } from '@tracepilot/sdk';
 
 init({
   apiKey: process.env.TRACEPILOT_API_KEY,
+  endpoint: process.env.TRACEPILOT_ENDPOINT || 'http://localhost:4000',
   serviceName: 'checkout-service',
   environment: 'production'
 });
@@ -31,11 +32,23 @@ init({
 try {
   // Application code
 } catch (err) {
-  captureException(err, {
+  await captureException(err, {
     tags: { tenantId: 'tenant-45' },
     level: 'error'
   });
+  await flush();
 }
+```
+
+You can also use the `tracepilot` singleton directly:
+```typescript
+import { tracepilot } from '@tracepilot/sdk';
+
+tracepilot.init({
+  apiKey: process.env.TRACEPILOT_API_KEY,
+  endpoint: process.env.TRACEPILOT_ENDPOINT || 'http://localhost:4000',
+  environment: 'production'
+});
 ```
 
 ## Express Middleware
@@ -44,7 +57,12 @@ import express from 'express';
 import { init, requestHandler, errorHandler } from '@tracepilot/sdk';
 
 const app = express();
-init({ serviceName: 'api-gateway' });
+
+init({
+  apiKey: process.env.TRACEPILOT_API_KEY,
+  endpoint: process.env.TRACEPILOT_ENDPOINT || 'http://localhost:4000',
+  serviceName: 'api-gateway'
+});
 
 app.use(requestHandler());
 

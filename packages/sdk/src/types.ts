@@ -19,6 +19,7 @@ export interface Breadcrumb {
 export interface TracePilotConfig {
   apiKey?: string;
   endpoint?: string;
+  serviceName?: string;
   release?: string;
   environment?: string;
   timeoutMs?: number;
