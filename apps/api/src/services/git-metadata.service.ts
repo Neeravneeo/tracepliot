@@ -1,5 +1,5 @@
 // ponytail: lightweight local git and deployment metadata extractor
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 
 export interface GitMetadataResult {
   commitSha: string | null;
@@ -36,9 +36,10 @@ export class GitMetadataService {
     if (repoPath) {
       try {
         if (!commitSha) {
-          commitSha = execSync("git rev-parse HEAD", { cwd: repoPath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+          commitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
         }
-        const logOutput = execSync(`git log -1 --format="%an|%aI" ${commitSha}`, {
+        if (!/^[a-f0-9]{4,64}$/i.test(commitSha)) throw new Error("Invalid commit ID");
+        const logOutput = execFileSync("git", ["log", "-1", "--format=%an|%aI", commitSha], {
           cwd: repoPath,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"]
@@ -50,7 +51,7 @@ export class GitMetadataService {
           if (parsedDate) commitTime = new Date(parsedDate);
         }
 
-        const diffOutput = execSync(`git diff-tree --no-commit-id --name-only -r ${commitSha}`, {
+        const diffOutput = execFileSync("git", ["diff-tree", "--no-commit-id", "--name-only", "-r", commitSha], {
           cwd: repoPath,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"]

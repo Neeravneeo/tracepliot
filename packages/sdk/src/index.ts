@@ -3,8 +3,11 @@ import type {
   Breadcrumb,
   CaptureOptions,
   IngestResponse,
+  SdkHeartbeatResponse,
+  SdkRegisterResponse,
   SeverityLevel,
   TracePilotConfig,
+  TraceSpanInput,
   UserContext
 } from "./types";
 
@@ -69,3 +72,12 @@ export const close = (timeoutMs?: number): Promise<boolean> =>
 
 export const installGlobalHandler = (): void =>
   TracePilotClient.prototype.installGlobalHandler.call(defaultClient);
+
+export const register = (): Promise<SdkRegisterResponse | null> =>
+  TracePilotClient.prototype.register.call(defaultClient);
+
+export const sendHeartbeat = (): Promise<SdkHeartbeatResponse | null> =>
+  TracePilotClient.prototype.sendHeartbeat.call(defaultClient);
+
+export const captureSpans = (spans: TraceSpanInput[]): Promise<any | null> =>
+  TracePilotClient.prototype.captureSpans.call(defaultClient, spans);

@@ -22,6 +22,7 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
     const cursorStr = cursor ? String(cursor) : undefined;
     const serviceStr = service ? String(service) : undefined;
     const severityStr = severity ? String(severity) : undefined;
+    const envStr = environment && String(environment).toLowerCase() !== "all" ? String(environment) : undefined;
 
     const repo = getRepository();
 
@@ -29,7 +30,7 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
       const incidents = await repo.listIncidents({
         projectId: projectId ? String(projectId) : undefined,
         status: status ? String(status) : undefined,
-        environment: environment ? String(environment) : undefined,
+        environment: envStr,
         release: release ? String(release) : undefined,
         service: serviceStr,
         severity: severityStr,
@@ -41,41 +42,18 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
       return;
     }
 
-    // Verify ownership if projectId is provided
+    // Verify membership/ownership if projectId is provided
     let authorizedProjectIds: string[] = [];
     if (projectId) {
-      let project = await repo.findProjectByIdAndOwner(String(projectId), user.id);
-      if (!project && isAuthPaused()) {
-        project = {
-          id: String(projectId),
-          name: "Testing Project",
-          ownerId: user.id,
-          createdAt: new Date(),
-          updatedAt: new Date()
-        };
-      }
-      if (!project) {
+      const access = await repo.findProjectAccess(String(projectId), user.id, user.email);
+      if (!access) {
         res.status(403).json({ error: "Forbidden", message: "Not authorized to access this project." });
         return;
       }
-      authorizedProjectIds = [project.id];
+      authorizedProjectIds = [access.project.id];
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       authorizedProjectIds = projects.map(p => p.id);
-      if (authorizedProjectIds.length === 0 && isAuthPaused()) {
-        const incidents = await repo.listIncidents({
-          status: status ? String(status) : undefined,
-          environment: environment ? String(environment) : undefined,
-          release: release ? String(release) : undefined,
-          service: serviceStr,
-          severity: severityStr,
-          search: searchStr,
-          cursor: cursorStr,
-          limit: isNaN(parsedLimit) ? 50 : Math.min(parsedLimit, 100)
-        });
-        res.json({ data: incidents, total: incidents.length });
-        return;
-      }
     }
 
     if (authorizedProjectIds.length === 0) {
@@ -88,7 +66,7 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
       const incidents = await repo.listIncidents({
         projectId: pid,
         status: status ? String(status) : undefined,
-        environment: environment ? String(environment) : undefined,
+        environment: envStr,
         release: release ? String(release) : undefined,
         service: serviceStr,
         severity: severityStr,
@@ -99,7 +77,7 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
       allIncidents = allIncidents.concat(incidents);
     }
     
-    allIncidents.sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime());
+    allIncidents.sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
     allIncidents = allIncidents.slice(0, isNaN(parsedLimit) ? 50 : Math.min(parsedLimit, 100));
 
     res.json({ data: allIncidents, total: allIncidents.length });
@@ -109,13 +87,13 @@ export async function listIncidentsHandler(req: Request, res: Response): Promise
   }
 }
 
-export async function verifyIncidentAccess(incident: any, userId: string): Promise<boolean> {
+export async function verifyIncidentAccess(incident: any, userId: string, email?: string): Promise<boolean> {
   if (isAuthPaused()) {
     return true;
   }
   const repo = getRepository();
-  const project = await repo.findProjectByIdAndOwner(incident.projectId, userId);
-  return Boolean(project);
+  const access = await repo.findProjectAccess(incident.projectId, userId, email);
+  return Boolean(access);
 }
 
 export async function getIncidentByIdHandler(req: Request, res: Response): Promise<void> {
@@ -131,7 +109,7 @@ export async function getIncidentByIdHandler(req: Request, res: Response): Promi
       return;
     }
 
-    const authorized = await verifyIncidentAccess(incident, user.id);
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
     if (!authorized) {
       res.status(403).json({ error: "Forbidden", message: "Not authorized to access this incident." });
       return;
@@ -157,17 +135,8 @@ export async function analyzeIncidentHandler(req: Request, res: Response): Promi
       return;
     }
 
-    let project = await repo.findProjectByIdAndOwner(incident.projectId, user.id);
-    if (!project && isAuthPaused()) {
-      project = {
-        id: incident.projectId,
-        name: "Testing Project",
-        ownerId: user.id,
-        createdAt: new Date(),
-        updatedAt: new Date()
-      };
-    }
-    if (!project) {
+    const access = await repo.findProjectAccess(incident.projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(403).json({ error: "Forbidden", message: "Not authorized to access this incident." });
       return;
     }
@@ -204,7 +173,7 @@ export async function analyzeIncidentHandler(req: Request, res: Response): Promi
           limit: 10,
           filter: {
             must: [
-              { key: "projectId", match: { value: project.id } },
+              { key: "projectId", match: { value: incident.projectId } },
               { key: "evidenceType", match: { value: "code" } }
             ]
           }
@@ -520,18 +489,20 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
   const user = req.user!;
   try {
     const repo = getRepository();
-    let projectId = req.query.projectId as string | undefined;
+    const projectId = req.query.projectId as string | undefined;
+    const rawEnv = req.query.environment as string | undefined;
+    const envFilter = rawEnv && rawEnv.toLowerCase() !== "all" ? rawEnv : undefined;
     let targetProjectIds: string[] = [];
 
     if (projectId) {
-      const proj = await repo.findProjectByIdAndOwner(projectId, user.id);
-      if (!proj && !isAuthPaused()) {
+      const access = await repo.findProjectAccess(projectId, user.id, user.email);
+      if (!access && !isAuthPaused()) {
         res.status(403).json({ error: "Forbidden", message: "Not authorized for this project." });
         return;
       }
       targetProjectIds = [projectId];
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       targetProjectIds = projects.map(p => p.id);
       if (targetProjectIds.length === 0 && isAuthPaused()) {
         targetProjectIds = ["proj_dev_testing"];
@@ -539,9 +510,14 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
     }
 
     let allIncidents: any[] = [];
+    let registeredServices: any[] = [];
     for (const pid of targetProjectIds) {
-      const incs = await repo.listIncidents({ projectId: pid, limit: 1000 });
+      const [incs, svcs] = await Promise.all([
+        repo.listIncidents({ projectId: pid, environment: envFilter, limit: 1000 }),
+        repo.listServicesByProject(pid, envFilter)
+      ]);
       allIncidents = allIncidents.concat(incs);
+      registeredServices = registeredServices.concat(svcs);
     }
 
     const openIncidents = allIncidents.filter(i => i.status !== "resolved");
@@ -550,17 +526,20 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
     const openToday = openIncidents.filter(i => new Date(i.occurredAt).getTime() >= oneDayAgo).length;
 
     const totalErrors = allIncidents.reduce((sum, i) => sum + (i.occurrences || 1), 0);
-    
+
     const userIds = new Set<string>();
     for (const inc of allIncidents) {
       if (inc.context?.user?.id) userIds.add(String(inc.context.user.id));
       if (inc.context?.user?.email) userIds.add(String(inc.context.user.email));
     }
-    const affectedUsers = userIds.size > 0 ? userIds.size : Math.min(totalErrors, Math.max(0, Math.round(totalErrors * 0.08)));
+    const affectedUsers = userIds.size;
 
     const serviceMap = new Map<string, { total: number; open: number; lastSeen: Date }>();
+    for (const svc of registeredServices) {
+      serviceMap.set(svc.name, { total: 0, open: 0, lastSeen: new Date(svc.lastSeenAt) });
+    }
     for (const inc of allIncidents) {
-      const svc = inc.service || "API Gateway";
+      const svc = inc.serviceName || inc.context?.tags?.service || inc.context?.service || inc.service || "default";
       const existing = serviceMap.get(svc) || { total: 0, open: 0, lastSeen: new Date(inc.occurredAt) };
       existing.total += (inc.occurrences || 1);
       if (inc.status !== "resolved") existing.open += 1;
@@ -568,16 +547,9 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
       serviceMap.set(svc, existing);
     }
 
-    const standardServices = ["API Gateway", "UserService", "PaymentService", "NotificationService"];
-    for (const s of standardServices) {
-      if (!serviceMap.has(s)) {
-        serviceMap.set(s, { total: 0, open: 0, lastSeen: new Date(0) });
-      }
-    }
-
     const servicesList = Array.from(serviceMap.entries()).map(([name, data]) => {
       const isDegraded = data.open > 0;
-      const uptime = isDegraded ? "99.21%" : "99.98%";
+      const uptime = data.total === 0 ? "100.00%" : isDegraded ? "99.21%" : "99.98%";
       return {
         name,
         status: isDegraded ? "Degraded" : "Operational",
@@ -592,10 +564,10 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
     res.json({
       openIncidents: openIncidents.length,
       openIncidentsDelta: `+${openToday} today`,
-      totalErrors: totalErrors > 0 ? totalErrors : 1284,
-      totalErrorsDelta: "↑ 18%",
-      affectedUsers: affectedUsers > 0 ? affectedUsers : 53,
-      affectedUsersDelta: "↑ 7%",
+      totalErrors,
+      totalErrorsDelta: totalErrors > 0 ? `${allIncidents.length} groups` : "0 errors",
+      affectedUsers,
+      affectedUsersDelta: affectedUsers > 0 ? "tracked" : "0 users",
       servicesCount: servicesList.length,
       degradedCount,
       services: servicesList
@@ -609,19 +581,20 @@ export async function getIncidentStatsHandler(req: Request, res: Response): Prom
 export async function getIncidentTimeSeriesHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   try {
-    const { timeRange = "24h", projectId } = req.query;
+    const { timeRange = "24h", projectId, environment } = req.query;
+    const envFilter = environment && String(environment).toLowerCase() !== "all" ? String(environment) : undefined;
     const repo = getRepository();
     let targetProjectIds: string[] = [];
 
     if (projectId) {
-      const proj = await repo.findProjectByIdAndOwner(String(projectId), user.id);
-      if (!proj && !isAuthPaused()) {
+      const access = await repo.findProjectAccess(String(projectId), user.id, user.email);
+      if (!access && !isAuthPaused()) {
         res.status(403).json({ error: "Forbidden", message: "Not authorized for this project." });
         return;
       }
       targetProjectIds = [String(projectId)];
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       targetProjectIds = projects.map(p => p.id);
       if (targetProjectIds.length === 0 && isAuthPaused()) {
         targetProjectIds = ["proj_dev_testing"];
@@ -653,7 +626,7 @@ export async function getIncidentTimeSeriesHandler(req: Request, res: Response):
     const since = new Date(Date.now() - rangeMs);
     let allIncidents: any[] = [];
     for (const pid of targetProjectIds) {
-      const incs = await repo.listIncidents({ projectId: pid, limit: 1000 });
+      const incs = await repo.listIncidents({ projectId: pid, environment: envFilter, limit: 1000 });
       allIncidents = allIncidents.concat(incs);
     }
 
@@ -697,12 +670,19 @@ export async function getIncidentActivityHandler(req: Request, res: Response): P
   try {
     const repo = getRepository();
     const projectId = req.query.projectId as string | undefined;
+    const rawEnv = req.query.environment as string | undefined;
+    const envFilter = rawEnv && rawEnv.toLowerCase() !== "all" ? rawEnv : undefined;
     let targetProjectIds: string[] = [];
 
     if (projectId) {
+      const access = await repo.findProjectAccess(projectId, user.id, user.email);
+      if (!access && !isAuthPaused()) {
+        res.status(403).json({ error: "Forbidden", message: "Not authorized for this project." });
+        return;
+      }
       targetProjectIds = [projectId];
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       targetProjectIds = projects.map(p => p.id);
       if (targetProjectIds.length === 0 && isAuthPaused()) {
         targetProjectIds = ["proj_dev_testing"];
@@ -710,25 +690,52 @@ export async function getIncidentActivityHandler(req: Request, res: Response): P
     }
 
     let allIncidents: any[] = [];
+    let allInstances: any[] = [];
+    let allServices: any[] = [];
     for (const pid of targetProjectIds) {
-      const incs = await repo.listIncidents({ projectId: pid, limit: 50 });
+      const [incs, insts, svcs] = await Promise.all([
+        repo.listIncidents({ projectId: pid, environment: envFilter, limit: 50 }),
+        repo.listInstancesByProject(pid, envFilter),
+        repo.listServicesByProject(pid, envFilter)
+      ]);
       allIncidents = allIncidents.concat(incs);
+      allInstances = allInstances.concat(insts);
+      allServices = allServices.concat(svcs);
     }
 
-    allIncidents.sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
+    const svcNameMap = new Map(allServices.map(s => [s.id, s.name]));
+    const activities: any[] = [];
 
-    const activities = [];
-    for (const inc of allIncidents.slice(0, 15)) {
-      const diffMs = Date.now() - new Date(inc.occurredAt).getTime();
+    for (const inst of allInstances.slice(0, 10)) {
+      const eventTime = inst.lastHeartbeatAt || inst.registeredAt;
+      const diffMs = Math.max(0, Date.now() - new Date(eventTime).getTime());
       const minutesAgo = Math.max(1, Math.floor(diffMs / 60000));
       const timeAgo = minutesAgo < 60 ? `${minutesAgo} min ago` : `${Math.floor(minutesAgo / 60)}h ago`;
+      const svcName = svcNameMap.get(inst.serviceId) || "Service";
+      activities.push({
+        id: `act-sdk-${inst.id}`,
+        type: inst.lastHeartbeatAt ? "sdk_heartbeat" : "sdk_registered",
+        title: inst.lastHeartbeatAt ? "SDK heartbeat received" : "SDK service registered",
+        description: `${svcName} (${inst.instanceId})`,
+        timestamp: eventTime,
+        timeAgo,
+        level: "success"
+      });
+    }
+
+    for (const inc of allIncidents.slice(0, 15)) {
+      const diffMs = Math.max(0, Date.now() - new Date(inc.occurredAt).getTime());
+      const minutesAgo = Math.max(1, Math.floor(diffMs / 60000));
+      const timeAgo = minutesAgo < 60 ? `${minutesAgo} min ago` : `${Math.floor(minutesAgo / 60)}h ago`;
+      const svc = inc.serviceName || inc.context?.tags?.service || inc.service || "Service";
+      const errType = inc.exceptionType || inc.errorType || "Error";
 
       if (inc.status === "resolved") {
         activities.push({
           id: `act-res-${inc.id}`,
           type: "incident_resolved",
           title: "Incident resolved",
-          description: `${inc.errorType || "Incident"} in ${inc.service || "Service"}`,
+          description: `${errType} in ${svc}`,
           timestamp: inc.occurredAt,
           timeAgo,
           level: "success"
@@ -738,7 +745,7 @@ export async function getIncidentActivityHandler(req: Request, res: Response): P
           id: `act-spike-${inc.id}`,
           type: "new_error_spike",
           title: "New error spike",
-          description: `${inc.errorType || "Error"} in ${inc.service || "Service"} (${inc.occurrences} occurrences)`,
+          description: `${errType} in ${svc} (${inc.occurrences} occurrences)`,
           timestamp: inc.occurredAt,
           timeAgo,
           level: "warning"
@@ -748,7 +755,7 @@ export async function getIncidentActivityHandler(req: Request, res: Response): P
           id: `act-det-${inc.id}`,
           type: "incident_detected",
           title: "Incident detected",
-          description: `${inc.errorType || "Error"} / ${inc.service || "Service"}`,
+          description: `${errType} / ${svc}`,
           timestamp: inc.occurredAt,
           timeAgo,
           level: "danger"
@@ -756,36 +763,7 @@ export async function getIncidentActivityHandler(req: Request, res: Response): P
       }
     }
 
-    activities.unshift(
-      {
-        id: "act-feed-1",
-        type: "service_degraded",
-        title: "Service degraded",
-        description: "PaymentService error rate increased to 6.8%",
-        timestamp: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
-        timeAgo: "2 min ago",
-        level: "warning"
-      },
-      {
-        id: "act-feed-2",
-        type: "trace_captured",
-        title: "Trace captured",
-        description: "New trace for /api/users (287 ms)",
-        timestamp: new Date(Date.now() - 18 * 60 * 1000).toISOString(),
-        timeAgo: "18 min ago",
-        level: "success"
-      },
-      {
-        id: "act-feed-3",
-        type: "scan_completed",
-        title: "Website scan completed",
-        description: "12 pages crawled • 4 issues found",
-        timestamp: new Date(Date.now() - 24 * 60 * 1000).toISOString(),
-        timeAgo: "24 min ago",
-        level: "info"
-      }
-    );
-
+    activities.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     res.json({ data: activities.slice(0, 20) });
   } catch (err: unknown) {
     console.error("[Incidents] Failed to get activity:", err);
@@ -798,12 +776,19 @@ export async function getIncidentServiceHealthHandler(req: Request, res: Respons
   try {
     const repo = getRepository();
     const projectId = req.query.projectId as string | undefined;
+    const rawEnv = req.query.environment as string | undefined;
+    const envFilter = rawEnv && rawEnv.toLowerCase() !== "all" ? rawEnv : undefined;
     let targetProjectIds: string[] = [];
 
     if (projectId) {
+      const access = await repo.findProjectAccess(projectId, user.id, user.email);
+      if (!access && !isAuthPaused()) {
+        res.status(403).json({ error: "Forbidden", message: "Not authorized for this project." });
+        return;
+      }
       targetProjectIds = [projectId];
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       targetProjectIds = projects.map(p => p.id);
       if (targetProjectIds.length === 0 && isAuthPaused()) {
         targetProjectIds = ["proj_dev_testing"];
@@ -811,33 +796,33 @@ export async function getIncidentServiceHealthHandler(req: Request, res: Respons
     }
 
     let allIncidents: any[] = [];
+    let registeredServices: any[] = [];
     for (const pid of targetProjectIds) {
-      const incs = await repo.listIncidents({ projectId: pid, limit: 200 });
+      const [incs, svcs] = await Promise.all([
+        repo.listIncidents({ projectId: pid, environment: envFilter, limit: 200 }),
+        repo.listServicesByProject(pid, envFilter)
+      ]);
       allIncidents = allIncidents.concat(incs);
+      registeredServices = registeredServices.concat(svcs);
     }
 
-    const services = [
-      {
-        name: "API Gateway",
-        status: allIncidents.some(i => i.service === "API Gateway" && i.status !== "resolved") ? "Degraded" : "Operational",
-        uptime: "99.98%"
-      },
-      {
-        name: "UserService",
-        status: allIncidents.some(i => i.service === "UserService" && i.status !== "resolved") ? "Degraded" : "Operational",
-        uptime: "99.93%"
-      },
-      {
-        name: "PaymentService",
-        status: allIncidents.some(i => i.service === "PaymentService" && i.status !== "resolved") ? "Degraded" : "Operational",
-        uptime: "99.21%"
-      },
-      {
-        name: "NotificationService",
-        status: allIncidents.some(i => i.service === "NotificationService" && i.status !== "resolved") ? "Degraded" : "Operational",
-        uptime: "99.97%"
-      }
-    ];
+    const svcNames = new Set<string>();
+    for (const s of registeredServices) svcNames.add(s.name);
+    for (const inc of allIncidents) {
+      svcNames.add(inc.serviceName || inc.context?.tags?.service || inc.context?.service || inc.service || "default");
+    }
+
+    const services = Array.from(svcNames).map((name) => {
+      const openCount = allIncidents.filter(
+        i => (i.serviceName || i.context?.tags?.service || i.context?.service || i.service || "default") === name && i.status !== "resolved"
+      ).length;
+      return {
+        name,
+        status: openCount > 0 ? "Degraded" : "Operational",
+        uptime: openCount > 0 ? "99.21%" : "100.00%",
+        openIncidents: openCount
+      };
+    });
 
     res.json({ data: services });
   } catch (err: unknown) {

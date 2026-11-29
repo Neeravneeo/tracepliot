@@ -1,56 +1,76 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { fetchApi } from '../api';
+import { fetchApi, SESSION_REJECTED_EVENT } from '../api';
+import { neonAuth } from '../neonAuth';
 
 type AppContextType = {
   incidents: any[];
+  projects: any[];
+  currentProject: any | null;
   loading: boolean;
   error: string | null;
   lastSynced: Date | null;
   toast: string | null;
   newIncidentIds: Set<string>;
   retry: () => void;
+  refreshProjects: () => Promise<void>;
   user: any | null;
   token: string | null;
   authPaused: boolean;
+  sessionRejected: boolean;
   login: (email: string, pass: string) => Promise<void>;
   register: (email: string, pass: string) => Promise<void>;
   logout: () => void;
   currentProjectId: string | null;
   setCurrentProjectId: (id: string | null) => void;
+  environment: string;
+  setEnvironment: (env: string) => void;
+  timeRange: string;
+  setTimeRange: (range: string) => void;
 };
 
 const AppContext = createContext<AppContextType>({
   incidents: [],
+  projects: [],
+  currentProject: null,
   loading: true,
   error: null,
   lastSynced: null,
   toast: null,
   newIncidentIds: new Set(),
   retry: () => {},
+  refreshProjects: async () => {},
   user: null,
   token: null,
   authPaused: false,
+  sessionRejected: false,
   login: async () => {},
   register: async () => {},
   logout: () => {},
   currentProjectId: null,
-  setCurrentProjectId: () => {}
+  setCurrentProjectId: () => {},
+  environment: 'all',
+  setEnvironment: () => {},
+  timeRange: '24h',
+  setTimeRange: () => {}
 });
 
 export const AppProvider = ({ children }: { children: React.ReactNode }) => {
-  const isViteAuthPaused = import.meta.env.VITE_PAUSE_AUTH === 'true';
-  const devUser = { id: 'dev_testing_user', email: 'developer@tracepilot.dev' };
-
-  const [authPaused, setAuthPaused] = useState<boolean>(isViteAuthPaused);
-  const [user, setUser] = useState<any | null>(() => {
-    return isViteAuthPaused ? devUser : null;
-  });
-  const [token, setToken] = useState<string | null>(() => {
-    return localStorage.getItem('tracepilot_token') || (isViteAuthPaused ? 'dev_testing_token' : null);
+  const [authPaused, setAuthPaused] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [sessionRejected, setSessionRejected] = useState(false);
+  const [user, setUser] = useState<any | null>(null);
+  const [token, setToken] = useState(() => {
+    const stored = localStorage.getItem('tracepilot_token');
+    return stored === 'dev_testing_token' ? null : stored;
   });
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(() => {
-    return localStorage.getItem('tracepilot_project_id') || (isViteAuthPaused ? 'proj_dev_testing' : null);
+    return localStorage.getItem('tracepilot_project_id') || null;
   });
+  const [projects, setProjects] = useState<any[]>([]);
+  const [environment, setEnvironmentState] = useState<string>(() => {
+    return localStorage.getItem('tracepilot_environment') || 'all';
+  });
+  const [timeRange, setTimeRange] = useState<string>('24h');
 
   const [incidents, setIncidents] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -60,33 +80,39 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
   const [newIncidentIds, setNewIncidentIds] = useState<Set<string>>(new Set());
   const [retryCount, setRetryCount] = useState(0);
 
-  // Check whether authentication is paused on backend for testing
+  const setEnvironment = useCallback((env: string) => {
+    setEnvironmentState(env);
+    localStorage.setItem('tracepilot_environment', env);
+  }, []);
+
   useEffect(() => {
-    let isMounted = true;
-    fetchApi('/auth/status')
-      .then(res => {
-        if (!isMounted) return;
-        if (res && res.authPaused) {
-          setAuthPaused(true);
-          setUser((u: any) => u || devUser);
-          setToken((t: any) => {
-            if (!t) {
-              localStorage.setItem('tracepilot_token', 'dev_testing_token');
-              return 'dev_testing_token';
-            }
-            return t;
-          });
+    const controller = new AbortController();
+    if (localStorage.getItem('tracepilot_token') === 'dev_testing_token') {
+      localStorage.removeItem('tracepilot_token');
+    }
+    async function checkAuthMode() {
+      try {
+        if (neonAuth) {
+          const session = await neonAuth.getSession();
+          const neonToken = session.data?.session?.token;
+          if (neonToken && !controller.signal.aborted) {
+            localStorage.setItem('tracepilot_auth_provider', 'neon');
+            localStorage.setItem('tracepilot_token', neonToken);
+            setToken(neonToken);
+            setUser(session.data?.user ?? null);
+          }
         }
-      })
-      .catch(() => {
-        if (isViteAuthPaused && isMounted) {
-          setAuthPaused(true);
-          setUser(devUser);
-          setToken('dev_testing_token');
-        }
-      });
-    return () => { isMounted = false; };
-  }, [isViteAuthPaused]);
+        const response = await fetchApi('/auth/status', { signal: controller.signal });
+        if (!controller.signal.aborted) setAuthPaused(response?.authPaused === true);
+      } catch {
+        // Without confirmation from the API, require a user session.
+      } finally {
+        if (!controller.signal.aborted) setAuthReady(true);
+      }
+    }
+    void checkAuthMode();
+    return () => controller.abort();
+  }, []);
 
   const retry = useCallback(() => {
     setLoading(true);
@@ -99,6 +125,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
       method: 'POST',
       body: JSON.stringify({ email, password: pass })
     });
+    setSessionRejected(false);
+    localStorage.removeItem('tracepilot_auth_provider');
     localStorage.setItem('tracepilot_token', res.token);
     setToken(res.token);
     setUser(res.user);
@@ -110,20 +138,52 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
       method: 'POST',
       body: JSON.stringify({ email, password: pass })
     });
+    setSessionRejected(false);
+    localStorage.removeItem('tracepilot_auth_provider');
     localStorage.setItem('tracepilot_token', res.token);
     setToken(res.token);
     setUser(res.user);
     setRetryCount(c => c + 1);
   };
 
-  const logout = () => {
+  const logout = useCallback(() => {
+    if (localStorage.getItem('tracepilot_auth_provider') === 'neon') void neonAuth?.signOut();
+    localStorage.removeItem('tracepilot_auth_provider');
     localStorage.removeItem('tracepilot_token');
     localStorage.removeItem('tracepilot_project_id');
     setToken(null);
     setUser(null);
+    setProjects([]);
     setCurrentProjectId(null);
     setIncidents([]);
-  };
+    setError(null);
+    setSessionRejected(false);
+  }, []);
+
+  useEffect(() => {
+    function handleRejectedSession() {
+      logout();
+      setAuthPaused(false);
+      setSessionRejected(true);
+    }
+    window.addEventListener(SESSION_REJECTED_EVENT, handleRejectedSession);
+    return () => window.removeEventListener(SESSION_REJECTED_EVENT, handleRejectedSession);
+  }, [logout]);
+
+  const refreshProjects = useCallback(async () => {
+    if (!token && !authPaused) return;
+    try {
+      const resp = await fetchApi('/projects');
+      const list = Array.isArray(resp?.data) ? resp.data : [];
+      setProjects(list);
+      setCurrentProjectId((prev) => {
+        if (prev && list.some((project: any) => project.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    } catch (err) {
+      console.error('Failed to load projects', err);
+    }
+  }, [token, authPaused]);
 
   useEffect(() => {
     if (currentProjectId) {
@@ -134,19 +194,26 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
   }, [currentProjectId]);
 
   useEffect(() => {
+    if (!authReady) return;
     let isMounted = true;
     let initialLoadDone = false;
     let knownIds = new Set<string>();
+    setIncidents([]);
 
     const loadData = async () => {
-      if (!token) {
+      if (!token && !authPaused) {
         setLoading(false);
         return;
       }
 
       try {
-        const query = currentProjectId ? `?projectId=${currentProjectId}&limit=100` : `?limit=100`;
-        const resp = await fetchApi(`/incidents${query}`);
+        await refreshProjects();
+        if (!isMounted) return;
+
+        const params = new URLSearchParams({ limit: '100' });
+        if (currentProjectId) params.set('projectId', currentProjectId);
+        if (environment && environment !== 'all') params.set('environment', environment);
+        const resp = await fetchApi(`/incidents?${params.toString()}`);
         if (!isMounted) return;
         
         const incs = resp.data || [];
@@ -183,25 +250,24 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
       } catch (err: any) {
         if (!isMounted) return;
         console.error("Failed to load incidents", err);
-        if (err.message?.includes('Unauthorized') && !authPaused && !isViteAuthPaused) {
-          logout();
-        } else {
-          setError(err.message || 'Unable to connect to TracePilot API');
-        }
+        setError(err.message || 'Unable to connect to TracePilot API');
       } finally {
         if (isMounted) setLoading(false);
       }
     };
 
     loadData();
-    const interval = setInterval(loadData, 3000);
+    const interval = setInterval(loadData, 5000);
     return () => { isMounted = false; clearInterval(interval); };
-  }, [retryCount]);
+  }, [authReady, authPaused, retryCount, token, currentProjectId, environment, refreshProjects]);
+
+  const currentProject = projects.find((p: any) => p.id === currentProjectId) || null;
 
   return (
     <AppContext.Provider value={{ 
-      incidents, loading, error, lastSynced, toast, newIncidentIds, retry,
-      user, token, authPaused, login, register, logout, currentProjectId, setCurrentProjectId 
+      incidents, projects, currentProject, loading, error, lastSynced, toast, newIncidentIds, retry, refreshProjects,
+      user, token, authPaused, sessionRejected, login, register, logout, currentProjectId, setCurrentProjectId,
+      environment, setEnvironment, timeRange, setTimeRange
     }}>
       {children}
     </AppContext.Provider>

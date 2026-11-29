@@ -53,17 +53,33 @@ export function verifyApiKeyHash(candidateKey: string, storedHash: string): bool
   return false;
 }
 
+export function maskApiKey(rawKey: string, publicId?: string): string {
+  const trimmed = rawKey.trim();
+  const tail = trimmed.slice(-4);
+  if (publicId) {
+    const prefix = trimmed.split("_").slice(0, 2).join("_") || "tp_live";
+    return `${prefix}_${publicId}_••••••••${tail}`;
+  }
+  return `${trimmed.slice(0, 12)}••••••••${tail}`;
+}
+
 /**
- * Generates a high-entropy cryptographically random API key.
- * Format: tp_live_<publicId>_<secretEntropy>
+ * Generates a high-entropy cryptographically random API key and HMAC-SHA-256 verifier.
+ * Format: tp_live_<publicId>_<secretEntropy> (or tp_src_<publicId>_<secretEntropy> for source keys)
  */
-export function generateApiKey(prefix = "tp_live"): { rawKey: string; keyHash: string; publicId: string } {
-  const publicId = crypto.randomBytes(8).toString("hex");
+export function generateApiKey(prefix = "tp_live"): {
+  rawKey: string;
+  keyHash: string;
+  publicId: string;
+  maskedKey: string;
+} {
+  const publicId = crypto.randomBytes(6).toString("hex");
   const secretEntropy = crypto.randomBytes(24).toString("hex");
   const rawKey = `${prefix}_${publicId}_${secretEntropy}`;
-  const keyHash = hashApiKey(rawKey);
+  const keyHash = hmacApiKey(rawKey);
+  const maskedKey = maskApiKey(rawKey, publicId);
 
-  return { rawKey, keyHash, publicId };
+  return { rawKey, keyHash, publicId, maskedKey };
 }
 
 /**

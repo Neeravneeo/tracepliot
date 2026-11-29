@@ -4,6 +4,10 @@ import fs from "fs";
 import path from "path";
 
 describe("A03 — Configuration & Secret Containment", () => {
+  it("requires production signing secrets", () => {
+    expect(() => validateConfig({ NODE_ENV: "production" })).toThrow("JWT_SECRET must contain at least 32 characters");
+    expect(() => validateConfig({ NODE_ENV: "production", JWT_SECRET: "a".repeat(32), API_KEY_SECRET: "b".repeat(32) })).not.toThrow();
+  });
   it("should validate default configuration safely", () => {
     const config = validateConfig({
       NODE_ENV: "development",

@@ -1,0 +1,91 @@
+.scan-monitor {
+  width: min(100%, 700px);
+  margin: clamp(10px, 4vw, 40px) auto;
+  padding: clamp(16px, 3vw, 30px);
+  border: 1px solid var(--border);
+  border-radius: 21px;
+  background: var(--surface);
+  color: var(--text-primary);
+}
+.scan-monitor-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+}
+.scan-monitor-icon {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+  background: var(--accent-dark);
+  color: var(--accent-primary);
+}
+.scan-monitor h1 { font-size: clamp(23px, 3vw, 35px); font-weight: 550; letter-spacing: -.045em; line-height: 1.1; }
+.scan-monitor-header p { margin-top: 7px; font-size: 12px; color: var(--text-muted); }
+.scan-monitor code { font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+.scan-monitor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 5px 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.scan-monitor-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.scan-monitor[data-status="running"] .scan-monitor-status { color: var(--accent-primary); }
+.scan-monitor[data-status="completed"] .scan-monitor-status { color: var(--success); }
+.scan-monitor[data-status="failed"] .scan-monitor-status { color: var(--danger); }
+.scan-monitor-chart {
+  margin-top: 22px;
+  padding: clamp(14px, 3vw, 22px);
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: var(--surface-elevated);
+}
+.scan-monitor-metric { display: flex; justify-content: space-between; align-items: end; gap: 12px; }
+.scan-monitor-metric h2 { font-size: 15px; font-weight: 600; }
+.scan-monitor-metric p { font-size: 13px; color: var(--text-muted); }
+.scan-monitor-metric strong { font-size: clamp(34px, 6vw, 55px); font-weight: 520; line-height: .95; letter-spacing: -.065em; color: var(--accent-primary); font-variant-numeric: tabular-nums; }
+.scan-monitor-dots { display: grid; grid-template-columns: repeat(25, minmax(0, 1fr)); justify-items: center; gap: 7px 3px; margin-top: 18px; }
+.scan-monitor-dots span { width: min(100%, 13px); aspect-ratio: 1; border-radius: 50%; background: var(--border); }
+.scan-monitor-dots span[data-filled="true"] { background: var(--accent-primary); }
+.scan-monitor-target {
+  display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 12px;
+  border: 1px solid var(--border); border-radius: 10px;
+}
+.scan-monitor-target > svg { color: var(--accent-primary); flex: none; }
+.scan-monitor-target span, .scan-monitor-target code { display: block; }
+.scan-monitor-target span { font-size: 12px; color: var(--text-muted); }
+.scan-monitor-error { margin-top: 12px; font-size: 13px; color: var(--danger); overflow-wrap: anywhere; }
+.scan-monitor-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+.scan-monitor-footer :is(a, button) {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px;
+  padding: 6px 12px; border-radius: 10px;
+  font: 550 13px var(--font-sans); text-decoration: none;
+}
+.scan-monitor-back { color: var(--text-secondary); }
+.scan-monitor-back:hover { background: var(--surface-elevated); }
+.scan-monitor-report { background: var(--action); color: white; }
+.scan-monitor-cancel {
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border));
+  background: var(--surface);
+  color: var(--danger);
+  cursor: pointer;
+}
+.scan-monitor-cancel-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; background: color-mix(in srgb, var(--danger) 12%, var(--surface)); }
+.scan-monitor-cancel:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+.scan-monitor-cancel:disabled { opacity: .72; cursor: default; }
+@media (max-width: 550px) {
+  .scan-monitor-header { grid-template-columns: auto minmax(0, 1fr); }
+  .scan-monitor-status { grid-column: 2; justify-self: start; }
+  .scan-monitor-dots { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .scan-monitor-dots span { transition: background-color 240ms ease; }
+  .scan-monitor-cancel { transition: background-color 160ms ease; }
+}

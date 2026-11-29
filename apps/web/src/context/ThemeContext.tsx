@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 
 type Theme = 'dark' | 'light';
 
@@ -10,18 +11,24 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [theme, setTheme] = useState<Theme>(() => {
-    const savedTheme = localStorage.getItem('tracepilot_theme');
-    return (savedTheme === 'light' || savedTheme === 'dark') ? savedTheme : 'dark';
-  });
+  const { pathname } = useLocation();
+  const publicPage = ['/', '/home', '/landing'].includes(pathname);
+  const key = publicPage ? 'tracepilot_theme' : 'tracepilot_workspace_theme';
+  const [preferences, setPreferences] = useState(() => ({
+    tracepilot_theme: localStorage.getItem('tracepilot_theme'),
+    tracepilot_workspace_theme: localStorage.getItem('tracepilot_workspace_theme'),
+  }));
+  const saved = preferences[key];
+  const theme: Theme = saved === 'dark' || saved === 'light' ? saved : publicPage ? 'dark' : 'light';
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('tracepilot_theme', theme);
   }, [theme]);
 
   const toggleTheme = () => {
-    setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+    const next = theme === 'dark' ? 'light' : 'dark';
+    localStorage.setItem(key, next);
+    setPreferences(prev => ({ ...prev, [key]: next }));
   };
 
   return (

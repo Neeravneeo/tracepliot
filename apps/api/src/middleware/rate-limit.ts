@@ -26,7 +26,7 @@ export function createRateLimiter(options: {
 
     const key = options.keyGenerator
       ? options.keyGenerator(req)
-      : (req.headers["x-forwarded-for"] as string) || req.ip || "unknown_client";
+      : req.ip || "unknown_client";
 
     const now = Date.now();
     const entry = rateLimitStore.get(key);

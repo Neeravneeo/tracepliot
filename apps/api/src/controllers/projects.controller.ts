@@ -1,28 +1,63 @@
 import { Request, Response } from "express";
-import { getRepository } from "../db";
-import { generateApiKey, hashApiKey } from "../crypto";
+import {
+  ApiKeyRecord,
+  ApiKeyScope,
+  ApiKeyType,
+  computeConnectionState,
+  DEFAULT_SDK_SCOPES,
+  DEFAULT_SOURCE_SCOPES,
+  getRepository
+} from "../db";
+import { generateApiKey } from "../crypto";
 import { isAuthPaused } from "../middleware/auth";
 
+function sanitizeApiKey(key: ApiKeyRecord) {
+  return {
+    id: key.id,
+    projectId: key.projectId,
+    name: key.name,
+    publicId: key.publicId || null,
+    maskedKey: key.maskedKey || "tp_••••",
+    keyType: key.keyType || "sdk",
+    scopes: key.scopes || DEFAULT_SDK_SCOPES,
+    allowedEnvironment: key.allowedEnvironment || null,
+    expiresAt: key.expiresAt || null,
+    lastUsedAt: key.lastUsedAt || null,
+    rotatedFromId: key.rotatedFromId || null,
+    createdAt: key.createdAt,
+    revokedAt: key.revokedAt || null
+  };
+}
+
 export async function createProjectHandler(req: Request, res: Response): Promise<void> {
-  const { name } = req.body;
+  const { name, environments } = req.body || {};
   const ownerId = req.user!.id;
 
-  if (!name || typeof name !== "string") {
+  if (!name || typeof name !== "string" || !name.trim()) {
     res.status(400).json({ error: "BadRequest", message: "Project name is required." });
     return;
   }
 
   try {
     const repo = getRepository();
-    const project = await repo.createProject(name, ownerId);
-    
-    // Generate initial API key
-    const { rawKey, keyHash } = generateApiKey();
-    await repo.createApiKey(project.id, keyHash, "Default Key");
+    const project = await repo.createProject(name.trim(), ownerId, undefined, req.user?.email);
+    if (Array.isArray(environments) && environments.length > 0) {
+      await repo.updateProject(project.id, { environments: environments.map(String) });
+    }
 
-    res.status(201).json({ 
+    const { rawKey, keyHash, publicId, maskedKey } = generateApiKey("tp_live");
+    const createdKey = await repo.createApiKey(project.id, keyHash, "Default SDK Key", {
+      publicId,
+      maskedKey,
+      keyType: "sdk",
+      scopes: DEFAULT_SDK_SCOPES,
+      actorUserId: ownerId
+    });
+
+    res.status(201).json({
       project,
-      initialApiKey: rawKey // Only shown once
+      initialApiKey: rawKey, // Only shown once
+      initialKeyMetadata: sanitizeApiKey(createdKey)
     });
   } catch (err: unknown) {
     console.error("[Projects] Error creating project:", err);
@@ -34,15 +69,45 @@ export async function listProjectsHandler(req: Request, res: Response): Promise<
   const ownerId = req.user!.id;
   try {
     const repo = getRepository();
-    let projects = await repo.listProjectsByOwner(ownerId);
+    let projects = await repo.listProjectsByOwner(ownerId, req.user?.email);
     if (projects.length === 0 && isAuthPaused()) {
       let defaultProj = await repo.findProjectByIdAndOwner("proj_dev_testing", ownerId);
       if (!defaultProj) {
-        defaultProj = await repo.createProject("Dev Testing Project", ownerId, "proj_dev_testing");
+        defaultProj = await repo.createProject("TracePilot Demo Project", ownerId, "proj_dev_testing", req.user?.email);
       }
       projects = [defaultProj];
     }
-    res.status(200).json({ data: projects });
+
+    const now = new Date();
+    const enriched = await Promise.all(
+      projects.map(async (p) => {
+        const [services, instances, incidents, keys] = await Promise.all([
+          repo.listServicesByProject(p.id),
+          repo.listInstancesByProject(p.id),
+          repo.listIncidents({ projectId: p.id, limit: 200 }),
+          repo.listApiKeys(p.id)
+        ]);
+        const states = instances.map((i) => computeConnectionState(i.lastHeartbeatAt, now));
+        const connectionState = states.includes("connected")
+          ? "connected"
+          : states.includes("delayed")
+          ? "delayed"
+          : states.includes("offline")
+          ? "offline"
+          : "awaiting";
+        return {
+          ...p,
+          connectionState,
+          serviceCount: services.length,
+          instanceCount: instances.length,
+          connectedInstances: states.filter((s) => s === "connected").length,
+          openIncidents: incidents.filter((i) => i.status !== "resolved").length,
+          activeKeyCount: keys.filter((k) => !k.revokedAt && (!k.expiresAt || new Date(k.expiresAt) > now)).length
+        };
+      })
+    );
+
+    res.status(200).json({ data: enriched });
   } catch (err: unknown) {
     console.error("[Projects] Error listing projects:", err);
     res.status(500).json({ error: "InternalServerError", message: "Failed to list projects." });
@@ -51,51 +116,104 @@ export async function listProjectsHandler(req: Request, res: Response): Promise<
 
 export async function getProjectByIdHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
   try {
     const repo = getRepository();
-    let project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    
-    if (!project && isAuthPaused()) {
-      project = {
-        id: projectId,
-        name: "Dev Testing Project",
-        ownerId,
-        createdAt: new Date(),
-        updatedAt: new Date()
-      };
-    }
-    
-    if (!project) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+
+    if (!access) {
+      if (isAuthPaused() && projectId === "proj_dev_testing") {
+        const devProj = await repo.createProject("TracePilot Demo Project", user.id, "proj_dev_testing", user.email);
+        res.status(200).json({ data: devProj });
+        return;
+      }
       res.status(404).json({ error: "NotFound", message: "Project not found." });
       return;
     }
-    
-    res.status(200).json({ data: project });
+
+    res.status(200).json({ data: access.project, role: access.role });
   } catch (err: unknown) {
     console.error("[Projects] Error getting project:", err);
     res.status(500).json({ error: "InternalServerError", message: "Failed to get project." });
   }
 }
 
-export async function createApiKeyHandler(req: Request, res: Response): Promise<void> {
+export async function listApiKeysHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
-  const { name } = req.body;
+  const user = req.user!;
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project) {
-      res.status(404).json({ error: "NotFound", message: "Project not found." });
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to view project API keys." });
       return;
     }
 
-    const { rawKey, keyHash } = generateApiKey();
-    const apiKeyRecord = await repo.createApiKey(project.id, keyHash, name || "New Key");
+    const [keys, audits] = await Promise.all([
+      repo.listApiKeys(projectId),
+      repo.listCredentialAudits(projectId)
+    ]);
 
-    res.status(201).json({ 
-      data: apiKeyRecord,
+    res.status(200).json({
+      data: keys.map(sanitizeApiKey),
+      audits
+    });
+  } catch (err: unknown) {
+    console.error("[Projects] Error listing API keys:", err);
+    res.status(500).json({ error: "InternalServerError", message: "Failed to list API keys." });
+  }
+}
+
+export async function createApiKeyHandler(req: Request, res: Response): Promise<void> {
+  const { projectId } = req.params;
+  const user = req.user!;
+  const { name, keyType, scopes, allowedEnvironment, expiresInDays } = req.body || {};
+
+  try {
+    const repo = getRepository();
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access) {
+      res.status(404).json({ error: "NotFound", message: "Project not found." });
+      return;
+    }
+    if (access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can create API keys." });
+      return;
+    }
+
+    const resolvedType: ApiKeyType = keyType === "source" ? "source" : "sdk";
+    const resolvedScopes: ApiKeyScope[] = Array.isArray(scopes) && scopes.length > 0
+      ? scopes
+      : resolvedType === "source"
+      ? [...DEFAULT_SOURCE_SCOPES]
+      : [...DEFAULT_SDK_SCOPES];
+
+    // Enforce credential separation: sdk keys cannot request ingest:source
+    if (resolvedType === "sdk" && resolvedScopes.includes("ingest:source")) {
+      res.status(400).json({ error: "BadRequest", message: "SDK keys cannot include 'ingest:source' scope." });
+      return;
+    }
+
+    let expiresAt: Date | null = null;
+    if (typeof expiresInDays === "number" && expiresInDays > 0) {
+      expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000);
+    }
+
+    const prefix = resolvedType === "source" ? "tp_src" : "tp_live";
+    const { rawKey, keyHash, publicId, maskedKey } = generateApiKey(prefix);
+    const apiKeyRecord = await repo.createApiKey(projectId, keyHash, name || "New Key", {
+      publicId,
+      maskedKey,
+      keyType: resolvedType,
+      scopes: resolvedScopes,
+      allowedEnvironment: typeof allowedEnvironment === "string" && allowedEnvironment.trim() ? allowedEnvironment.trim() : null,
+      expiresAt,
+      actorUserId: user.id
+    });
+
+    res.status(201).json({
+      data: sanitizeApiKey(apiKeyRecord),
       key: rawKey // IMPORTANT: Show only once
     });
   } catch (err: unknown) {
@@ -104,19 +222,81 @@ export async function createApiKeyHandler(req: Request, res: Response): Promise<
   }
 }
 
-export async function revokeApiKeyHandler(req: Request, res: Response): Promise<void> {
+export async function rotateApiKeyHandler(req: Request, res: Response): Promise<void> {
   const { projectId, keyId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
+  const { name, expiresInDays } = req.body || {};
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
       return;
     }
+    if (access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can rotate API keys." });
+      return;
+    }
 
-    const success = await repo.revokeApiKey(projectId, keyId);
+    const existing = await repo.findApiKeyById(projectId, keyId);
+    if (!existing || existing.revokedAt) {
+      res.status(404).json({ error: "NotFound", message: "Active API key not found." });
+      return;
+    }
+
+    const prefix = existing.keyType === "source" ? "tp_src" : "tp_live";
+    const { rawKey, keyHash, publicId, maskedKey } = generateApiKey(prefix);
+    const expiresAt = typeof expiresInDays === "number" && expiresInDays > 0
+      ? new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000)
+      : undefined;
+
+    const rotated = await repo.rotateApiKey(
+      projectId,
+      keyId,
+      {
+        keyHash,
+        publicId,
+        maskedKey,
+        name: typeof name === "string" && name.trim() ? name.trim() : undefined,
+        expiresAt
+      },
+      user.id
+    );
+
+    if (!rotated) {
+      res.status(404).json({ error: "NotFound", message: "API key not found or already revoked." });
+      return;
+    }
+
+    res.status(201).json({
+      data: sanitizeApiKey(rotated),
+      key: rawKey, // Shown once
+      revokedKeyId: keyId
+    });
+  } catch (err: unknown) {
+    console.error("[Projects] Error rotating API key:", err);
+    res.status(500).json({ error: "InternalServerError", message: "Failed to rotate API key." });
+  }
+}
+
+export async function revokeApiKeyHandler(req: Request, res: Response): Promise<void> {
+  const { projectId, keyId } = req.params;
+  const user = req.user!;
+
+  try {
+    const repo = getRepository();
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access) {
+      res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
+      return;
+    }
+    if (access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can revoke API keys." });
+      return;
+    }
+
+    const success = await repo.revokeApiKey(projectId, keyId, user.id);
     if (!success) {
       res.status(404).json({ error: "NotFound", message: "API key not found or already revoked." });
       return;
@@ -131,14 +311,18 @@ export async function revokeApiKeyHandler(req: Request, res: Response): Promise<
 
 export async function updateProjectHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
   const { name, environments, retentionDays } = req.body || {};
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
+      return;
+    }
+    if (access && access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can update project settings." });
       return;
     }
 
@@ -162,12 +346,12 @@ export async function updateProjectHandler(req: Request, res: Response): Promise
 
 export async function listProjectMembersHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
       return;
     }
@@ -182,7 +366,7 @@ export async function listProjectMembersHandler(req: Request, res: Response): Pr
 
 export async function addProjectMemberHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
   const { email, role } = req.body || {};
 
   if (!email || typeof email !== "string" || !email.includes("@")) {
@@ -190,13 +374,17 @@ export async function addProjectMemberHandler(req: Request, res: Response): Prom
     return;
   }
 
-  const validRole = (role === "owner" || role === "admin" || role === "member") ? role : "member";
+  const validRole = role === "owner" || role === "admin" || role === "member" ? role : "member";
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
+      return;
+    }
+    if (access && access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can add project members." });
       return;
     }
 
@@ -210,13 +398,17 @@ export async function addProjectMemberHandler(req: Request, res: Response): Prom
 
 export async function removeProjectMemberHandler(req: Request, res: Response): Promise<void> {
   const { projectId, memberId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
+      return;
+    }
+    if (access && access.role === "member") {
+      res.status(403).json({ error: "Forbidden", message: "Only owners or admins can remove members." });
       return;
     }
 
@@ -239,36 +431,53 @@ export async function removeProjectMemberHandler(req: Request, res: Response): P
 
 export async function getProjectOnboardingHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
       return;
     }
 
+    const project = access?.project;
+    const [evidence, jobs, services, instances] = await Promise.all([
+      repo.listCodeEvidence(projectId),
+      repo.listIngestionJobs(projectId),
+      repo.listServicesByProject(projectId),
+      repo.listInstancesByProject(projectId)
+    ]);
+
+    const uniqueFiles = new Set(evidence.map((e) => e.filePath));
+    const latestJob = jobs
+      .filter((j) => j.status === "completed")
+      .sort((a, b) => new Date(b.completedAt || b.createdAt).getTime() - new Date(a.completedAt || a.createdAt).getTime())[0];
+
+    const serviceSlug = project?.name?.toLowerCase().replace(/[^a-z0-9-]+/g, "-") || "my-service";
+
     res.json({
       data: {
         projectId,
-        name: project?.name || "Production App",
+        name: project?.name || "TracePilot Project",
         sdkInstallation: {
           npm: "npm install @neeravgoyal/tracepilot-sdk",
           pnpm: "pnpm add @neeravgoyal/tracepilot-sdk",
           yarn: "yarn add @neeravgoyal/tracepilot-sdk"
         },
-        sdkSnippet: `import { init, captureException } from '@neeravgoyal/tracepilot-sdk';\n\ninit({\n  apiKey: process.env.TRACEPILOT_API_KEY,\n  serviceName: '${project?.name?.toLowerCase().replace(/\\s+/g, '-') || 'api-gateway'}',\n  environment: 'production'\n});`,
+        sdkSnippet: `import { init, captureException } from '@neeravgoyal/tracepilot-sdk';\n\ninit({\n  apiKey: process.env.TRACEPILOT_API_KEY,\n  endpoint: process.env.TRACEPILOT_ENDPOINT,\n  serviceName: '${serviceSlug}',\n  environment: 'production',\n  release: '1.0.0'\n});`,
+        connectedServicesCount: services.length,
+        connectedInstancesCount: instances.length,
         ragStatus: {
-          embeddingModel: "nvidia/nemotron-3.5-embed-8b:free",
-          targetDimensions: 1024,
-          observedDimensions: 1024,
-          diagnosisModel: "nvidia/nemotron-3-ultra-550b-a55b:free",
-          activeCollection: "tracepilot-codebase",
-          status: "ready",
-          totalFiles: 14,
-          totalChunks: 86,
-          lastVerifiedAt: new Date().toISOString()
+          embeddingModel: process.env.OPENROUTER_EMBEDDING_MODEL || "nvidia/nemotron-3.5-embed-8b:free",
+          targetDimensions: Number(process.env.EMBEDDING_DIMENSIONS || 1024),
+          observedDimensions: Number(process.env.EMBEDDING_DIMENSIONS || 1024),
+          diagnosisModel: process.env.OPENROUTER_MODEL || "nvidia/nemotron-3-ultra-550b-a55b:free",
+          activeCollection: process.env.QDRANT_CODE_COLLECTION || "tracepilot_code_v2",
+          status: evidence.length > 0 ? "ready" : "not_indexed",
+          totalFiles: uniqueFiles.size,
+          totalChunks: evidence.length,
+          lastVerifiedAt: latestJob?.completedAt ? new Date(latestJob.completedAt).toISOString() : null
         }
       }
     });
@@ -280,13 +489,17 @@ export async function getProjectOnboardingHandler(req: Request, res: Response): 
 
 export async function deleteProjectHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
-  const ownerId = req.user!.id;
+  const user = req.user!;
 
   try {
     const repo = getRepository();
-    const project = await repo.findProjectByIdAndOwner(projectId, ownerId);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(404).json({ error: "NotFound", message: "Project not found or unauthorized." });
+      return;
+    }
+    if (access && access.role !== "owner") {
+      res.status(403).json({ error: "Forbidden", message: "Only the project owner can delete a project." });
       return;
     }
 
@@ -302,5 +515,3 @@ export async function deleteProjectHandler(req: Request, res: Response): Promise
     res.status(500).json({ error: "InternalServerError", message: "Failed to delete project." });
   }
 }
-
-

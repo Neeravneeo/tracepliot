@@ -133,7 +133,7 @@ export default function WebsiteHealthReport() {
 
   if (loading) {
     return (
-      <div style={{ textAlign: 'center', padding: '80px 20px', color: '#94a3b8' }}>
+      <div style={{ textAlign: 'center', padding: '80px 20px', color: 'var(--text-muted)' }}>
         <RefreshCw size={36} className="animate-spin" style={{ margin: '0 auto 16px' }} />
         <p style={{ fontSize: 16 }}>Loading website health report...</p>
       </div>
@@ -142,13 +142,13 @@ export default function WebsiteHealthReport() {
 
   if (error || !data) {
     return (
-      <div style={{ maxWidth: 600, margin: '60px auto', padding: 24, textAlign: 'center', backgroundColor: '#1e293b', borderRadius: 12, border: '1px solid #334155' }}>
+      <div style={{ maxWidth: 600, margin: '60px auto', padding: 24, textAlign: 'center', backgroundColor: 'var(--surface)', borderRadius: 12, border: '1px solid var(--border)' }}>
         <AlertTriangle size={40} color="#f87171" style={{ margin: '0 auto 12px' }} />
-        <h3 style={{ margin: 0, color: '#f8fafc' }}>Unable to Load Report</h3>
-        <p style={{ color: '#94a3b8', fontSize: 14 }}>{error || 'No report found.'}</p>
+        <h3 style={{ margin: 0, color: 'var(--text-primary)' }}>Unable to Load Report</h3>
+        <p style={{ color: 'var(--text-muted)', fontSize: 14 }}>{error || 'No report found.'}</p>
         <button
           onClick={() => navigate('/dashboard/website-scanner')}
-          style={{ marginTop: 12, padding: '8px 16px', backgroundColor: '#3b82f6', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}
+          style={{ marginTop: 12, padding: '8px 16px', backgroundColor: 'var(--action)', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}
         >
           Back to Scanner
         </button>
@@ -199,16 +199,16 @@ export default function WebsiteHealthReport() {
       {/* Top Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 16, marginBottom: 28 }}>
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#94a3b8', fontSize: 13, marginBottom: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-muted)', fontSize: 13, marginBottom: 4 }}>
             <span style={{ cursor: 'pointer' }} onClick={() => navigate('/dashboard/website-scanner')}>Website Scanner</span>
             <ChevronRight size={14} />
             <span>Health Audit Report</span>
           </div>
-          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700, color: '#f8fafc' }}>
+          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700, color: 'var(--text-primary)' }}>
             Website Health Audit Report
           </h1>
           <p style={{ margin: '4px 0 0', color: '#64748b', fontSize: 13 }}>
-            Scan ID: <span style={{ fontFamily: 'monospace', color: '#cbd5e1' }}>{scanId}</span> &bull; Scanned {summary.totalPages} page(s)
+            Scan ID: <span style={{ fontFamily: 'monospace', color: 'var(--text-secondary)' }}>{scanId}</span> &bull; Scanned {summary.totalPages} page(s)
           </p>
         </div>
 
@@ -216,9 +216,9 @@ export default function WebsiteHealthReport() {
           <button
             onClick={() => window.print()}
             style={{
-              backgroundColor: '#1e293b',
-              color: '#e2e8f0',
-              border: '1px solid #334155',
+              backgroundColor: 'var(--surface)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border)',
               borderRadius: 8,
               padding: '8px 16px',
               fontSize: 13,
@@ -235,9 +235,9 @@ export default function WebsiteHealthReport() {
           <button
             onClick={handleExportJson}
             style={{
-              backgroundColor: '#1e293b',
-              color: '#e2e8f0',
-              border: '1px solid #334155',
+              backgroundColor: 'var(--surface)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border)',
               borderRadius: 8,
               padding: '8px 16px',
               fontSize: 13,
@@ -253,7 +253,7 @@ export default function WebsiteHealthReport() {
           <button
             onClick={() => navigate('/dashboard/website-scanner')}
             style={{
-              backgroundColor: '#3b82f6',
+              backgroundColor: 'var(--action)',
               color: '#ffffff',
               border: 'none',
               borderRadius: 8,
@@ -269,11 +269,11 @@ export default function WebsiteHealthReport() {
       </div>
 
       {/* Main Score & AI Summary Bento Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 20, marginBottom: 28 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 20, marginBottom: 28 }}>
         {/* Score Gauge Card */}
         <div style={{
-          backgroundColor: '#1e293b',
-          border: '1px solid #334155',
+          backgroundColor: 'var(--surface)',
+          border: '1px solid var(--border)',
           borderRadius: 16,
           padding: '28px',
           display: 'flex',
@@ -282,7 +282,7 @@ export default function WebsiteHealthReport() {
           justifyContent: 'center',
           textAlign: 'center'
         }}>
-          <span style={{ fontSize: 13, color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>
+          <span style={{ fontSize: 13, color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>
             Website Health Score
           </span>
           <div style={{
@@ -303,21 +303,21 @@ export default function WebsiteHealthReport() {
               <div style={{ fontSize: 38, fontWeight: 800, color: scoreColor, lineHeight: 1 }}>
                 {overallScore}
               </div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>Grade {grade}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>Grade {grade}</div>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 16, fontSize: 12, color: '#94a3b8' }}>
+          <div style={{ display: 'flex', gap: 16, fontSize: 12, color: 'var(--text-muted)' }}>
             <span><b style={{ color: '#ef4444' }}>{summary.criticalCount}</b> Critical</span>
             <span><b style={{ color: '#f97316' }}>{summary.highCount}</b> High</span>
             <span><b style={{ color: '#f59e0b' }}>{summary.mediumCount}</b> Med</span>
-            <span><b style={{ color: '#3b82f6' }}>{summary.lowCount}</b> Low</span>
+            <span><b style={{ color: 'var(--action)' }}>{summary.lowCount}</b> Low</span>
           </div>
         </div>
 
         {/* AI Executive Summary Card */}
         <div style={{
-          backgroundColor: '#1e293b',
-          border: '1px solid #334155',
+          backgroundColor: 'var(--surface)',
+          border: '1px solid var(--border)',
           borderRadius: 16,
           padding: '24px',
           display: 'flex',
@@ -327,21 +327,21 @@ export default function WebsiteHealthReport() {
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
               <Sparkles size={18} color="#a855f7" />
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: '#f8fafc' }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: 'var(--text-primary)' }}>
                 AI Executive Summary
               </h3>
             </div>
-            <p style={{ color: '#cbd5e1', fontSize: 14, lineHeight: 1.5, margin: 0 }}>
+            <p style={{ color: 'var(--text-secondary)', fontSize: 14, lineHeight: 1.5, margin: 0 }}>
               {summary.executiveSummary}
             </p>
           </div>
 
           {summary.topRecommendations && summary.topRecommendations.length > 0 && (
-            <div style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid #334155' }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8', display: 'block', marginBottom: 8, textTransform: 'uppercase' }}>
+            <div style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)', display: 'block', marginBottom: 8, textTransform: 'uppercase' }}>
                 Actionable Fix Recommendations:
               </span>
-              <ul style={{ margin: 0, paddingLeft: 18, color: '#e2e8f0', fontSize: 13, lineHeight: 1.4 }}>
+              <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--text-secondary)', fontSize: 13, lineHeight: 1.4 }}>
                 {summary.topRecommendations.slice(0, 3).map((rec, i) => (
                   <li key={i} style={{ marginBottom: 4 }}>{rec}</li>
                 ))}
@@ -352,7 +352,7 @@ export default function WebsiteHealthReport() {
       </div>
 
       {/* Category Breakdown Cards */}
-      <h2 style={{ fontSize: 18, fontWeight: 600, color: '#f8fafc', marginBottom: 16 }}>
+      <h2 style={{ fontSize: 18, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 16 }}>
         Category Performance & Audits
       </h2>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14, marginBottom: 32 }}>
@@ -374,20 +374,20 @@ export default function WebsiteHealthReport() {
             <div
               key={cat.key}
               style={{
-                backgroundColor: '#1e293b',
-                border: '1px solid #334155',
+                backgroundColor: 'var(--surface)',
+                border: '1px solid var(--border)',
                 borderRadius: 12,
                 padding: '16px'
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8', fontSize: 12, marginBottom: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 12, marginBottom: 8 }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>{cat.icon} {cat.label}</span>
                 <span>{cat.weight}</span>
               </div>
-              <div style={{ fontSize: 24, fontWeight: 700, color: '#f8fafc', marginBottom: 8 }}>
+              <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 8 }}>
                 {score} <span style={{ fontSize: 13, color: '#64748b' }}>/ 100</span>
               </div>
-              <div style={{ height: 6, backgroundColor: '#0f172a', borderRadius: 3, overflow: 'hidden' }}>
+              <div style={{ height: 6, backgroundColor: 'var(--surface-elevated)', borderRadius: 3, overflow: 'hidden' }}>
                 <div style={{ height: '100%', width: `${score}%`, backgroundColor: barBg }} />
               </div>
             </div>
@@ -396,10 +396,10 @@ export default function WebsiteHealthReport() {
       </div>
 
       {/* Discovered Bugs Table */}
-      <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: 16, padding: '24px' }}>
+      <div style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 16, padding: '24px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 20 }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: '#f8fafc' }}>
+            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: 'var(--text-primary)' }}>
               Detected Issues & Defects ({filteredFindings.length})
             </h2>
             <p style={{ margin: '4px 0 0', color: '#64748b', fontSize: 13 }}>
@@ -417,10 +417,10 @@ export default function WebsiteHealthReport() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 style={{
                   padding: '8px 12px 8px 34px',
-                  backgroundColor: '#0f172a',
-                  border: '1px solid #334155',
+                  backgroundColor: 'var(--surface-elevated)',
+                  border: '1px solid var(--border)',
                   borderRadius: 6,
-                  color: '#f8fafc',
+                  color: 'var(--text-primary)',
                   fontSize: 13,
                   outline: 'none'
                 }}
@@ -434,10 +434,10 @@ export default function WebsiteHealthReport() {
               onChange={(e) => setSeverityFilter(e.target.value)}
               style={{
                 padding: '8px 12px',
-                backgroundColor: '#0f172a',
-                border: '1px solid #334155',
+                backgroundColor: 'var(--surface-elevated)',
+                border: '1px solid var(--border)',
                 borderRadius: 6,
-                color: '#f8fafc',
+                color: 'var(--text-primary)',
                 fontSize: 13,
                 outline: 'none'
               }}
@@ -455,10 +455,10 @@ export default function WebsiteHealthReport() {
               onChange={(e) => setCategoryFilter(e.target.value)}
               style={{
                 padding: '8px 12px',
-                backgroundColor: '#0f172a',
-                border: '1px solid #334155',
+                backgroundColor: 'var(--surface-elevated)',
+                border: '1px solid var(--border)',
                 borderRadius: 6,
-                color: '#f8fafc',
+                color: 'var(--text-primary)',
                 fontSize: 13,
                 outline: 'none'
               }}
@@ -479,7 +479,7 @@ export default function WebsiteHealthReport() {
         {filteredFindings.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '48px 16px', color: '#64748b' }}>
             <CheckCircle size={40} color="#10b981" style={{ margin: '0 auto 12px', opacity: 0.8 }} />
-            <h3 style={{ margin: 0, color: '#f8fafc' }}>No Issues Found Matching Filter</h3>
+            <h3 style={{ margin: 0, color: 'var(--text-primary)' }}>No Issues Found Matching Filter</h3>
             <p style={{ margin: '4px 0 0', fontSize: 13 }}>Try clearing your search query or filters.</p>
           </div>
         ) : (
@@ -496,8 +496,8 @@ export default function WebsiteHealthReport() {
                 <div
                   key={finding.id}
                   style={{
-                    backgroundColor: '#0f172a',
-                    border: '1px solid #334155',
+                    backgroundColor: 'var(--surface-elevated)',
+                    border: '1px solid var(--border)',
                     borderRadius: 10,
                     padding: '16px 20px',
                     display: 'flex',
@@ -522,8 +522,8 @@ export default function WebsiteHealthReport() {
                         {finding.severity}
                       </span>
                       <span style={{
-                        backgroundColor: '#1e293b',
-                        color: '#94a3b8',
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--text-muted)',
                         padding: '2px 8px',
                         borderRadius: 10,
                         fontSize: 11,
@@ -536,10 +536,10 @@ export default function WebsiteHealthReport() {
                       </span>
                     </div>
 
-                    <h4 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#f8fafc' }}>
+                    <h4 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>
                       {finding.title}
                     </h4>
-                    <p style={{ margin: '4px 0 0', color: '#94a3b8', fontSize: 13, lineHeight: 1.4 }}>
+                    <p style={{ margin: '4px 0 0', color: 'var(--text-muted)', fontSize: 13, lineHeight: 1.4 }}>
                       {finding.description}
                     </p>
                   </div>
@@ -569,7 +569,7 @@ export default function WebsiteHealthReport() {
                         onClick={() => handleCreateBug(finding)}
                         disabled={isConverting}
                         style={{
-                          backgroundColor: '#2563eb',
+                          backgroundColor: 'var(--action)',
                           color: '#ffffff',
                           border: 'none',
                           borderRadius: 6,
@@ -589,9 +589,9 @@ export default function WebsiteHealthReport() {
                     <button
                       onClick={() => navigate(`/dashboard/website-scanner/bugs/${finding.id}`)}
                       style={{
-                        backgroundColor: '#1e293b',
-                        color: '#cbd5e1',
-                        border: '1px solid #334155',
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border)',
                         borderRadius: 6,
                         padding: '6px 12px',
                         fontSize: 12,

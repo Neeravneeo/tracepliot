@@ -1,18 +1,43 @@
+import crypto from "crypto";
+import os from "os";
 import {
   Breadcrumb,
   CaptureOptions,
   IngestPayload,
   IngestResponse,
+  SdkHeartbeatResponse,
+  SdkRegisterResponse,
   SeverityLevel,
   TracePilotConfig,
+  TraceSpanInput,
   UserContext
 } from "./types";
-import { HttpTransport } from "./transport";
+import { HttpTransport, TransportStats } from "./transport";
 import { Scope } from "./scope";
 import {
   createExpressErrorHandler,
   createExpressRequestHandler
 } from "./integrations/express";
+
+const SDK_NAME = "@neeravgoyal/tracepilot-sdk";
+const SDK_VERSION = "0.1.0";
+const SENSITIVE_FIELD_REGEX = /^(password|token|secret|authorization|api_?key|cookie|credential)$/i;
+
+function sanitizeObject(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(sanitizeObject);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_FIELD_REGEX.test(k)) {
+      out[k] = "[REDACTED]";
+    } else if (typeof v === "object" && v !== null) {
+      out[k] = sanitizeObject(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
 export class TracePilotClient {
   private config: Required<TracePilotConfig> | null = null;
@@ -20,46 +45,81 @@ export class TracePilotClient {
   private globalScope = new Scope(100);
   private isInitialized = false;
   private isConsoleHooked = false;
+  private defaultInstanceId = `${os.hostname()}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private registrationPromise: Promise<SdkRegisterResponse | null> | null = null;
+  private isRegistered = false;
+  private uncaughtListener: ((error: Error) => void) | null = null;
+  private unhandledRejectionListener: ((reason: unknown) => void) | null = null;
+  private eventBatchBuffer: IngestPayload[] = [];
 
   /**
    * Initialize TracePilot client with configuration.
+   * Preserves singleton instanceId and prevents duplicate timers on repeated calls.
    */
   public init(config: TracePilotConfig): void {
-    const resolvedApiKey = config.apiKey || process.env.TRACEPILOT_API_KEY || "";
+    const resolvedApiKey = config.apiKey ?? process.env.TRACEPILOT_API_KEY ?? "";
     const resolvedEndpoint =
       config.endpoint || process.env.TRACEPILOT_ENDPOINT || "http://localhost:4000";
-    const resolvedServiceName = config.serviceName || process.env.TRACEPILOT_SERVICE || "";
+    const resolvedServiceName =
+      config.serviceName || process.env.TRACEPILOT_SERVICE || "default-service";
+    const resolvedNamespace =
+      config.namespace || process.env.TRACEPILOT_NAMESPACE || "default";
+    const resolvedInstanceId =
+      config.instanceId ||
+      process.env.TRACEPILOT_INSTANCE_ID ||
+      this.config?.instanceId ||
+      this.defaultInstanceId;
     const resolvedRelease = config.release || process.env.TRACEPILOT_RELEASE || "1.0.0";
+    const resolvedCommitSha =
+      config.commitSha || process.env.TRACEPILOT_COMMIT_SHA || process.env.GIT_COMMIT || "";
     const resolvedEnv =
       config.environment || process.env.NODE_ENV || "development";
     const resolvedTimeout = config.timeoutMs ?? 3000;
     const resolvedDebug = config.debug ?? (resolvedEnv !== "production");
     const resolvedMaxBreadcrumbs = config.maxBreadcrumbs ?? 100;
     const resolvedMaxRetries = config.maxRetries ?? 2;
+    const resolvedMaxQueueSize = config.maxQueueSize ?? 100;
+    const resolvedHeartbeatMs = config.heartbeatIntervalMs ?? 30_000;
+    const resolvedAutoRegister = config.autoRegister ?? true;
+    const resolvedEnableHeartbeat = config.enableHeartbeat ?? true;
     const resolvedAutoBreadcrumbs = config.autoBreadcrumbs ?? { console: true };
+
+    if (!/^https?:\/\//i.test(resolvedEndpoint)) {
+      if (resolvedDebug) {
+        console.warn(`[TracePilot] Invalid endpoint URL '${resolvedEndpoint}'. Must start with http:// or https://.`);
+      }
+    }
+
+    this.stopHeartbeat();
 
     this.config = {
       apiKey: resolvedApiKey,
       endpoint: resolvedEndpoint,
       serviceName: resolvedServiceName,
+      namespace: resolvedNamespace,
+      instanceId: resolvedInstanceId,
       release: resolvedRelease,
+      commitSha: resolvedCommitSha,
       environment: resolvedEnv,
       timeoutMs: resolvedTimeout,
       debug: resolvedDebug,
       maxBreadcrumbs: resolvedMaxBreadcrumbs,
       maxRetries: resolvedMaxRetries,
+      maxQueueSize: resolvedMaxQueueSize,
+      heartbeatIntervalMs: resolvedHeartbeatMs,
+      autoRegister: resolvedAutoRegister,
+      enableHeartbeat: resolvedEnableHeartbeat,
       autoBreadcrumbs: resolvedAutoBreadcrumbs
     };
 
     this.globalScope = new Scope(this.config.maxBreadcrumbs);
-    if (resolvedServiceName) {
+    if (config.serviceName || process.env.TRACEPILOT_SERVICE) {
       this.globalScope.setTag("service", resolvedServiceName);
     }
 
-    if (!resolvedApiKey) {
-      if (this.config.debug) {
-        console.warn("[TracePilot] Warning: Initialized without an API key. Events will not be transmitted.");
-      }
+    if (!resolvedApiKey && this.config.debug) {
+      console.warn("[TracePilot] Warning: Initialized without an API key. Events will not be transmitted.");
     }
 
     this.transport = new HttpTransport({
@@ -67,7 +127,8 @@ export class TracePilotClient {
       apiKey: this.config.apiKey,
       timeoutMs: this.config.timeoutMs,
       debug: this.config.debug,
-      maxRetries: this.config.maxRetries
+      maxRetries: this.config.maxRetries,
+      maxQueueSize: this.config.maxQueueSize
     });
 
     if (this.config.autoBreadcrumbs?.console) {
@@ -75,101 +136,187 @@ export class TracePilotClient {
     }
 
     this.isInitialized = true;
+    this.isRegistered = false;
+    this.registrationPromise = null;
+
+    if (resolvedApiKey && resolvedAutoRegister) {
+      this.register().catch(() => {});
+    }
+    if (resolvedApiKey && resolvedEnableHeartbeat && resolvedHeartbeatMs > 0) {
+      this.startHeartbeat();
+    }
+  }
+
+  public getInstanceId(): string {
+    return this.config?.instanceId || this.defaultInstanceId;
+  }
+
+  public getStats(): TransportStats {
+    return this.transport?.getStats() || { pending: 0, dropped: 0, sent: 0 };
   }
 
   /**
-   * Set user context on the global scope.
+   * Registers this SDK service & instance with the TracePilot backend (idempotent).
    */
+  public async register(): Promise<SdkRegisterResponse | null> {
+    if (!this.config?.apiKey || !this.transport) return null;
+    if (this.registrationPromise) return this.registrationPromise;
+
+    const payload = {
+      serviceName: this.config.serviceName,
+      namespace: this.config.namespace,
+      environment: this.config.environment,
+      instanceId: this.config.instanceId,
+      sdkName: SDK_NAME,
+      sdkVersion: SDK_VERSION,
+      runtime: {
+        language: "javascript",
+        version: typeof process !== "undefined" ? process.version : "unknown",
+        platform: typeof process !== "undefined" ? process.platform : undefined,
+        arch: typeof process !== "undefined" ? process.arch : undefined,
+        hostname: os.hostname()
+      },
+      release: this.config.release,
+      ...(this.config.commitSha ? { commitSha: this.config.commitSha } : {})
+    };
+
+    this.registrationPromise = this.transport
+      .postJson<SdkRegisterResponse>("/api/v1/sdk/register", payload)
+      .then((res) => {
+        if (res && res.status === "registered") {
+          this.isRegistered = true;
+        }
+        return res;
+      })
+      .finally(() => {
+        this.registrationPromise = null;
+      });
+
+    return this.registrationPromise;
+  }
+
+  /**
+   * Sends a single authenticated heartbeat to update server-side lastHeartbeatAt.
+   * Automatically triggers registration recovery if backend reports instance not registered.
+   */
+  public async sendHeartbeat(): Promise<SdkHeartbeatResponse | null> {
+    if (!this.config?.apiKey || !this.transport) return null;
+
+    if (!this.isRegistered) {
+      await this.register();
+    }
+
+    const res = await this.transport.postJson<any>("/api/v1/sdk/heartbeat", {
+      serviceName: this.config.serviceName,
+      namespace: this.config.namespace,
+      environment: this.config.environment,
+      instanceId: this.config.instanceId,
+      sdkVersion: SDK_VERSION,
+      release: this.config.release,
+      ...(this.config.commitSha ? { commitSha: this.config.commitSha } : {})
+    });
+
+    if (res && res.status === "not_registered") {
+      this.isRegistered = false;
+      await this.register();
+      return await this.transport.postJson<SdkHeartbeatResponse>("/api/v1/sdk/heartbeat", {
+        serviceName: this.config.serviceName,
+        namespace: this.config.namespace,
+        environment: this.config.environment,
+        instanceId: this.config.instanceId,
+        sdkVersion: SDK_VERSION,
+        release: this.config.release,
+        ...(this.config.commitSha ? { commitSha: this.config.commitSha } : {})
+      });
+    }
+
+    return res as SdkHeartbeatResponse | null;
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    if (!this.config || this.config.heartbeatIntervalMs <= 0) return;
+
+    const scheduleNext = () => {
+      if (!this.config || this.config.heartbeatIntervalMs <= 0) return;
+      const base = this.config.heartbeatIntervalMs;
+      const jitter = Math.floor((Math.random() - 0.5) * 0.2 * base);
+      const delayMs = Math.max(100, base + jitter);
+      this.heartbeatTimer = setTimeout(async () => {
+        await this.sendHeartbeat().catch(() => {});
+        if (this.heartbeatTimer) {
+          scheduleNext();
+        }
+      }, delayMs);
+      if (typeof this.heartbeatTimer.unref === "function") {
+        this.heartbeatTimer.unref();
+      }
+    };
+
+    scheduleNext();
+  }
+
+  public stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
   public setUser(user: UserContext | null): this {
     this.globalScope.setUser(user);
     return this;
   }
 
-  /**
-   * Retrieve current user context.
-   */
   public getUser(): UserContext | null {
     return this.globalScope.getUser();
   }
 
-  /**
-   * Set a key-value tag on the global scope.
-   */
   public setTag(key: string, value: string): this {
     this.globalScope.setTag(key, value);
     return this;
   }
 
-  /**
-   * Set multiple key-value tags on the global scope.
-   */
   public setTags(tags: Record<string, string>): this {
     this.globalScope.setTags(tags);
     return this;
   }
 
-  /**
-   * Retrieve current tags from the global scope.
-   */
   public getTags(): Record<string, string> {
     return this.globalScope.getTags();
   }
 
-  /**
-   * Attach arbitrary contextual data on the global scope.
-   */
   public setContext(key: string, value: unknown): this {
     this.globalScope.setContext(key, value);
     return this;
   }
 
-  /**
-   * Alias for setContext.
-   */
   public setExtra(key: string, value: unknown): this {
     return this.setContext(key, value);
   }
 
-  /**
-   * Retrieve current extra context.
-   */
   public getContext(): Record<string, unknown> {
     return this.globalScope.getContext();
   }
 
-  /**
-   * Record a breadcrumb in the global scope.
-   */
   public addBreadcrumb(breadcrumb: Breadcrumb): this {
     this.globalScope.addBreadcrumb(breadcrumb);
     return this;
   }
 
-  /**
-   * Retrieve all recorded breadcrumbs from the global scope.
-   */
   public getBreadcrumbs(): Breadcrumb[] {
     return this.globalScope.getBreadcrumbs();
   }
 
-  /**
-   * Clear recorded breadcrumbs from the global scope.
-   */
   public clearBreadcrumbs(): this {
     this.globalScope.clearBreadcrumbs();
     return this;
   }
 
-  /**
-   * Retrieve the global scope instance.
-   */
   public getScope(): Scope {
     return this.globalScope;
   }
 
-  /**
-   * Mutate the current scope with a custom configuration callback.
-   */
   public configureScope(callback: (scope: Scope) => void): this {
     try {
       callback(this.globalScope);
@@ -181,18 +328,11 @@ export class TracePilotClient {
     return this;
   }
 
-  /**
-   * Run an asynchronous or synchronous action inside an isolated child scope.
-   */
   public async withScope<T>(callback: (scope: Scope) => Promise<T> | T): Promise<T> {
     const childScope = this.globalScope.clone();
     return await callback(childScope);
   }
 
-  /**
-   * Capture an exception and dispatch it asynchronously to TracePilot.
-   * This method will NEVER throw or crash the host application.
-   */
   public async captureException(
     error: unknown,
     options?: CaptureOptions
@@ -200,9 +340,6 @@ export class TracePilotClient {
     return await this.captureExceptionWithScope(error, this.globalScope, options);
   }
 
-  /**
-   * Capture an exception with an explicitly provided scope (e.g. from an HTTP request).
-   */
   public async captureExceptionWithScope(
     error: unknown,
     scope?: Scope,
@@ -218,6 +355,14 @@ export class TracePilotClient {
         return null;
       }
 
+      if (error && typeof error === "object") {
+        try {
+          Object.defineProperty(error, "__tracepilot_captured", { value: true, enumerable: false, configurable: true });
+        } catch {
+          // Ignore non-extensible error
+        }
+      }
+
       const activeScope = scope || this.globalScope;
       const payload = this.buildPayload(error, activeScope, options);
 
@@ -231,8 +376,55 @@ export class TracePilotClient {
   }
 
   /**
-   * Capture an informational, warning, or error message as an incident.
+   * Queue an exception into a bounded memory batch and flush via flushBatch().
    */
+  public queueException(error: unknown, options?: CaptureOptions): boolean {
+    this.ensureInitialized();
+    const maxBatch = this.config?.maxQueueSize ?? 100;
+    if (this.eventBatchBuffer.length >= maxBatch) {
+      return false;
+    }
+    const payload = this.buildPayload(error, this.globalScope, options);
+    this.eventBatchBuffer.push(payload);
+    return true;
+  }
+
+  public async flushBatch(): Promise<any | null> {
+    if (!this.config?.apiKey || !this.transport || this.eventBatchBuffer.length === 0) {
+      return null;
+    }
+    const batch = this.eventBatchBuffer.splice(0, 50);
+    return await this.transport.sendBatch(batch);
+  }
+
+  /**
+   * Send distributed trace spans associated with this service and instance.
+   */
+  public async captureSpans(spans: TraceSpanInput[]): Promise<any | null> {
+    this.ensureInitialized();
+    if (!this.config?.apiKey || !this.transport || spans.length === 0) {
+      return null;
+    }
+    const formatted = spans.map((s) => ({
+      traceId: s.traceId,
+      spanId: s.spanId,
+      parentSpanId: s.parentSpanId || null,
+      serviceName: s.serviceName || this.config!.serviceName,
+      name: s.name,
+      startTime: s.startTime instanceof Date ? s.startTime.toISOString() : s.startTime,
+      endTime: s.endTime instanceof Date ? s.endTime.toISOString() : s.endTime,
+      statusCode: s.statusCode || "ok",
+      statusMessage: s.statusMessage || null,
+      attributes: sanitizeObject(s.attributes || {})
+    }));
+
+    return await this.transport.postJson("/api/v1/traces/spans", {
+      environment: this.config.environment,
+      instanceId: this.config.instanceId,
+      spans: formatted
+    });
+  }
+
   public async captureMessage(
     message: string,
     level: SeverityLevel = "info",
@@ -256,64 +448,71 @@ export class TracePilotClient {
     return await this.captureException(syntheticError, mergedOptions);
   }
 
-  /**
-   * Express request middleware for incoming HTTP requests.
-   */
   public requestHandler() {
     return createExpressRequestHandler(this);
   }
 
-  /**
-   * Express error middleware for capturing unhandled route exceptions.
-   */
   public errorHandler() {
     return createExpressErrorHandler(this);
   }
 
-  /**
-   * Flush pending requests within timeout.
-   */
   public async flush(timeoutMs = 2500): Promise<boolean> {
+    if (this.eventBatchBuffer.length > 0) {
+      await this.flushBatch().catch(() => {});
+    }
     if (!this.transport) {
       return true;
     }
     return await this.transport.flush(timeoutMs);
   }
 
-  /**
-   * Close the client and flush all pending events.
-   */
   public async close(timeoutMs = 2500): Promise<boolean> {
+    this.stopHeartbeat();
+    if (typeof process !== "undefined" && process.off) {
+      if (this.uncaughtListener) {
+        process.off("uncaughtException", this.uncaughtListener);
+        this.uncaughtListener = null;
+      }
+      if (this.unhandledRejectionListener) {
+        process.off("unhandledRejection", this.unhandledRejectionListener);
+        this.unhandledRejectionListener = null;
+      }
+    }
+    if (this.eventBatchBuffer.length > 0) {
+      await this.flushBatch().catch(() => {});
+    }
     if (!this.transport) {
       return true;
     }
     return await this.transport.close(timeoutMs);
   }
 
-  /**
-   * Install global unhandled rejection and uncaught exception handlers.
-   */
   public installGlobalHandler(): void {
     if (typeof process !== "undefined" && process.on) {
-      process.on("uncaughtException", (error: Error) => {
-        if (this.config?.debug) {
-          console.error("[TracePilot] Uncaught Exception caught by global handler:", error);
-        }
-        this.captureException(error, { level: "critical" });
-      });
+      if (!this.uncaughtListener) {
+        this.uncaughtListener = (error: Error) => {
+          if (error && typeof error === "object" && (error as any).__tracepilot_captured) return;
+          if (this.config?.debug) {
+            console.error("[TracePilot] Uncaught Exception caught by global handler:", error);
+          }
+          this.captureException(error, { level: "critical" });
+        };
+        process.on("uncaughtException", this.uncaughtListener);
+      }
 
-      process.on("unhandledRejection", (reason: unknown) => {
-        if (this.config?.debug) {
-          console.error("[TracePilot] Unhandled Rejection caught by global handler:", reason);
-        }
-        this.captureException(reason, { level: "error" });
-      });
+      if (!this.unhandledRejectionListener) {
+        this.unhandledRejectionListener = (reason: unknown) => {
+          if (reason && typeof reason === "object" && (reason as any).__tracepilot_captured) return;
+          if (this.config?.debug) {
+            console.error("[TracePilot] Unhandled Rejection caught by global handler:", reason);
+          }
+          this.captureException(reason, { level: "error" });
+        };
+        process.on("unhandledRejection", this.unhandledRejectionListener);
+      }
     }
   }
 
-  /**
-   * Safely instrument console.log, console.warn, and console.error to record breadcrumbs.
-   */
   public enableConsoleBreadcrumbs(): void {
     if (this.isConsoleHooked || typeof console === "undefined") {
       return;
@@ -336,7 +535,7 @@ export class TracePilotClient {
             level: "info"
           });
         } catch {
-          // Ignore formatting errors in console instrumentation
+          // Ignore
         } finally {
           isCapturing = false;
         }
@@ -418,14 +617,19 @@ export class TracePilotClient {
     const runtimePlatform = typeof process !== "undefined" ? process.platform : undefined;
 
     const payload: IngestPayload = {
+      eventId: `evt_${crypto.randomBytes(12).toString("hex")}`,
       eventType: "exception",
       timestamp: new Date().toISOString(),
       environment: this.config?.environment || "development",
       release: this.config?.release || "1.0.0",
+      serviceName: this.config?.serviceName,
+      namespace: this.config?.namespace,
+      instanceId: this.config?.instanceId,
       runtime: {
         language: "javascript",
         version: runtimeVersion,
-        platform: runtimePlatform
+        platform: runtimePlatform,
+        arch: typeof process !== "undefined" ? process.arch : undefined
       },
       exception: {
         type: exceptionType,
@@ -434,8 +638,10 @@ export class TracePilotClient {
       }
     };
 
-    // Apply active scope and any ad-hoc capture options
     scope.applyToPayload(payload, options);
+    if (payload.context) {
+      payload.context = sanitizeObject(payload.context) as Record<string, unknown>;
+    }
 
     return payload;
   }

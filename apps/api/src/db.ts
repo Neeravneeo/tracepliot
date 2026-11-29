@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import crypto from "crypto";
+import { hashApiKey, hmacApiKey, verifyApiKeyHash } from "./crypto";
 
 // Global Prisma client instance
 let prismaInstance: PrismaClient | null = null;
@@ -86,13 +87,119 @@ export interface TraceSummary {
   startTime: Date;
 }
 
+export type ApiKeyType = "sdk" | "source";
+export type ApiKeyScope =
+  | "sdk:register"
+  | "sdk:heartbeat"
+  | "ingest:events"
+  | "ingest:traces"
+  | "ingest:source";
+
+export const DEFAULT_SDK_SCOPES: ApiKeyScope[] = [
+  "sdk:register",
+  "sdk:heartbeat",
+  "ingest:events",
+  "ingest:traces"
+];
+
+export const DEFAULT_SOURCE_SCOPES: ApiKeyScope[] = ["ingest:source"];
+
+export type ConnectionState = "awaiting" | "connected" | "delayed" | "offline";
+
+export const HEARTBEAT_CONNECTED_MAX_AGE_MS = 90_000;
+export const HEARTBEAT_DELAYED_MAX_AGE_MS = 300_000;
+
+export function computeConnectionState(
+  lastHeartbeatAt?: Date | string | null,
+  now: Date = new Date()
+): ConnectionState {
+  if (!lastHeartbeatAt) return "awaiting";
+  const ts = lastHeartbeatAt instanceof Date ? lastHeartbeatAt.getTime() : new Date(lastHeartbeatAt).getTime();
+  if (isNaN(ts)) return "awaiting";
+  const ageMs = Math.max(0, now.getTime() - ts);
+  if (ageMs <= HEARTBEAT_CONNECTED_MAX_AGE_MS) return "connected";
+  if (ageMs <= HEARTBEAT_DELAYED_MAX_AGE_MS) return "delayed";
+  return "offline";
+}
+
 export interface ApiKeyRecord {
   id: string;
   projectId: string;
   keyHash: string;
+  publicId?: string | null;
+  maskedKey?: string | null;
+  keyType?: ApiKeyType;
+  scopes?: ApiKeyScope[];
+  allowedEnvironment?: string | null;
   name: string;
+  expiresAt?: Date | null;
+  lastUsedAt?: Date | null;
+  rotatedFromId?: string | null;
   createdAt: Date;
   revokedAt: Date | null;
+}
+
+export interface CreateApiKeyOptions {
+  publicId?: string;
+  maskedKey?: string;
+  keyType?: ApiKeyType;
+  scopes?: ApiKeyScope[];
+  allowedEnvironment?: string | null;
+  expiresAt?: Date | null;
+  rotatedFromId?: string | null;
+  actorUserId?: string | null;
+}
+
+export interface CredentialAuditRecord {
+  id: string;
+  projectId: string;
+  apiKeyId?: string | null;
+  actorUserId?: string | null;
+  action: "created" | "rotated" | "revoked";
+  metadata?: Record<string, unknown> | null;
+  createdAt: Date;
+}
+
+export interface ServiceRecord {
+  id: string;
+  projectId: string;
+  namespace: string;
+  name: string;
+  environment: string;
+  latestRelease?: string | null;
+  latestCommitSha?: string | null;
+  sdkVersion?: string | null;
+  firstSeenAt: Date;
+  lastSeenAt: Date;
+}
+
+export interface ServiceInstanceRecord {
+  id: string;
+  serviceId: string;
+  projectId: string;
+  instanceId: string;
+  sdkName: string;
+  sdkVersion: string;
+  runtime?: Record<string, unknown> | null;
+  release?: string | null;
+  commitSha?: string | null;
+  registeredAt: Date;
+  lastHeartbeatAt?: Date | null;
+  lastTelemetryAt?: Date | null;
+}
+
+export interface RegisterServiceInstanceInput {
+  projectId: string;
+  serviceName: string;
+  namespace?: string;
+  environment: string;
+  instanceId: string;
+  sdkName?: string;
+  sdkVersion?: string;
+  runtime?: Record<string, unknown> | null;
+  release?: string | null;
+  commitSha?: string | null;
+  now?: Date;
 }
 
 export interface IncidentRecord {
@@ -105,6 +212,8 @@ export interface IncidentRecord {
   stackTrace?: string | null;
   environment: string;
   release: string;
+  serviceName?: string | null;
+  instanceId?: string | null;
   runtime: any;
   context?: any;
   occurredAt: Date;
@@ -112,6 +221,7 @@ export interface IncidentRecord {
   occurrences?: number;
   lastSeenAt?: Date;
   eventId?: string | null;
+  deduplicated?: boolean;
   createdAt: Date;
 }
 
@@ -124,6 +234,8 @@ export interface CreateIncidentInput {
   stackTrace?: string;
   environment: string;
   release: string;
+  serviceName?: string;
+  instanceId?: string;
   runtime: Record<string, unknown>;
   context?: Record<string, unknown>;
   occurredAt: Date;
@@ -274,16 +386,55 @@ export interface ITracePilotRepository {
   
   // Projects & SDK Keys
   findProjectByApiKeyHash(hash: string): Promise<ProjectRecord | null>;
+  findApiKeyWithProject(rawApiKey: string): Promise<{ apiKey: ApiKeyRecord; project: ProjectRecord } | null>;
+  touchApiKeyLastUsed(keyId: string, now?: Date): Promise<void>;
   findProjectByIdAndOwner(projectId: string, ownerId: string): Promise<ProjectRecord | null>;
-  listProjectsByOwner(ownerId: string): Promise<ProjectRecord[]>;
-  createProject(name: string, ownerId: string, id?: string): Promise<ProjectRecord>;
+  findProjectAccess(
+    projectId: string,
+    userId: string,
+    email?: string
+  ): Promise<{ project: ProjectRecord; role: "owner" | "admin" | "member" } | null>;
+  listProjectsByOwner(ownerId: string, email?: string): Promise<ProjectRecord[]>;
+  createProject(name: string, ownerId: string, id?: string, creatorEmail?: string): Promise<ProjectRecord>;
   updateProject(id: string, updates: Partial<ProjectRecord>): Promise<ProjectRecord | null>;
   deleteProject(id: string): Promise<boolean>;
   listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]>;
-  addProjectMember(projectId: string, email: string, role?: "owner" | "admin" | "member"): Promise<ProjectMemberRecord>;
+  addProjectMember(projectId: string, email: string, role?: "owner" | "admin" | "member", userId?: string): Promise<ProjectMemberRecord>;
   removeProjectMember(projectId: string, memberId: string): Promise<boolean>;
-  createApiKey(projectId: string, keyHash: string, name: string): Promise<ApiKeyRecord>;
-  revokeApiKey(projectId: string, keyId: string): Promise<boolean>;
+  createApiKey(projectId: string, keyHash: string, name: string, options?: CreateApiKeyOptions): Promise<ApiKeyRecord>;
+  listApiKeys(projectId: string): Promise<ApiKeyRecord[]>;
+  findApiKeyById(projectId: string, keyId: string): Promise<ApiKeyRecord | null>;
+  rotateApiKey(
+    projectId: string,
+    keyId: string,
+    replacement: { keyHash: string; publicId: string; maskedKey: string; name?: string; expiresAt?: Date | null },
+    actorUserId?: string
+  ): Promise<ApiKeyRecord | null>;
+  revokeApiKey(projectId: string, keyId: string, actorUserId?: string): Promise<boolean>;
+  listCredentialAudits(projectId: string): Promise<CredentialAuditRecord[]>;
+
+  // Services & Running Instances (SDK Connectivity)
+  registerServiceInstance(input: RegisterServiceInstanceInput): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord }>;
+  recordInstanceHeartbeat(input: {
+    projectId: string;
+    serviceName: string;
+    namespace?: string;
+    environment: string;
+    instanceId: string;
+    sdkVersion?: string;
+    release?: string;
+    commitSha?: string;
+    now?: Date;
+  }): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord } | null>;
+  recordInstanceTelemetry(
+    projectId: string,
+    serviceName: string,
+    environment: string,
+    instanceId?: string,
+    now?: Date
+  ): Promise<void>;
+  listServicesByProject(projectId: string, environment?: string): Promise<ServiceRecord[]>;
+  listInstancesByProject(projectId: string, environment?: string): Promise<ServiceInstanceRecord[]>;
   createIncident(data: CreateIncidentInput): Promise<IncidentRecord>;
   findIncidentById(id: string): Promise<IncidentRecord | null>;
   listIncidents(filters?: {
@@ -399,7 +550,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findUserByEmail(email: string): Promise<UserRecord | null> {
     try {
       return await this.prisma.user.findUnique({ where: { email } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findUserByEmail(email);
     }
   }
@@ -407,7 +559,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findUserById(id: string): Promise<UserRecord | null> {
     try {
       return await this.prisma.user.findUnique({ where: { id } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findUserById(id);
     }
   }
@@ -417,9 +570,29 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
       return await this.prisma.user.create({
         data: { email, passwordHash }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createUser(email, passwordHash);
     }
+  }
+
+  private mapPrismaApiKey(k: any): ApiKeyRecord {
+    return {
+      id: k.id,
+      projectId: k.projectId,
+      keyHash: k.keyHash,
+      publicId: k.publicId ?? null,
+      maskedKey: k.maskedKey ?? null,
+      keyType: (k.keyType === "source" ? "source" : "sdk") as ApiKeyType,
+      scopes: Array.isArray(k.scopesJson) ? k.scopesJson : DEFAULT_SDK_SCOPES,
+      allowedEnvironment: k.allowedEnvironment ?? null,
+      name: k.name,
+      expiresAt: k.expiresAt ?? null,
+      lastUsedAt: k.lastUsedAt ?? null,
+      rotatedFromId: k.rotatedFromId ?? null,
+      createdAt: k.createdAt,
+      revokedAt: k.revokedAt ?? null
+    };
   }
 
   async findProjectByApiKeyHash(hash: string): Promise<ProjectRecord | null> {
@@ -432,86 +605,486 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         return apiKey.project;
       }
       return null;
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findProjectByApiKeyHash(hash);
     }
   }
 
-  async findProjectByIdAndOwner(projectId: string, ownerId: string): Promise<ProjectRecord | null> {
+  async findApiKeyWithProject(rawApiKey: string): Promise<{ apiKey: ApiKeyRecord; project: ProjectRecord } | null> {
     try {
-      return await this.prisma.project.findFirst({
-        where: { id: projectId, ownerId }
+      const candidateHmac = hmacApiKey(rawApiKey);
+      const candidateSha = hashApiKey(rawApiKey);
+      const rows = await this.prisma.apiKey.findMany({
+        where: { keyHash: { in: [candidateHmac, candidateSha] } },
+        include: { project: true }
       });
-    } catch {
-      return this.inMemory.findProjectByIdAndOwner(projectId, ownerId);
+      for (const row of rows) {
+        if (verifyApiKeyHash(rawApiKey, row.keyHash)) {
+          return { apiKey: this.mapPrismaApiKey(row), project: row.project };
+        }
+      }
+      return null;
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.findApiKeyWithProject(rawApiKey);
     }
   }
 
-  async listProjectsByOwner(ownerId: string): Promise<ProjectRecord[]> {
+  async touchApiKeyLastUsed(keyId: string, now: Date = new Date()): Promise<void> {
     try {
+      await (this.prisma as any).apiKey.update({
+        where: { id: keyId },
+        data: { lastUsedAt: now }
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      await this.inMemory.touchApiKeyLastUsed(keyId, now);
+    }
+  }
+
+  async findProjectByIdAndOwner(projectId: string, ownerId: string): Promise<ProjectRecord | null> {
+    const access = await this.findProjectAccess(projectId, ownerId);
+    return access ? access.project : null;
+  }
+
+  async findProjectAccess(
+    projectId: string,
+    userId: string,
+    email?: string
+  ): Promise<{ project: ProjectRecord; role: "owner" | "admin" | "member" } | null> {
+    try {
+      const project = await this.prisma.project.findUnique({ where: { id: projectId } });
+      if (!project) return null;
+      if (project.ownerId === userId) return { project, role: "owner" };
+      const member = await (this.prisma as any).projectMember.findFirst({
+        where: {
+          projectId,
+          OR: [...(userId ? [{ userId }] : []), ...(email ? [{ email }] : [])]
+        }
+      });
+      if (!member) return null;
+      const role = (member.role === "owner" || member.role === "admin" ? member.role : "member") as "owner" | "admin" | "member";
+      return { project, role };
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.findProjectAccess(projectId, userId, email);
+    }
+  }
+
+  async listProjectsByOwner(ownerId: string, email?: string): Promise<ProjectRecord[]> {
+    try {
+      const memberRows = await (this.prisma as any).projectMember.findMany({
+        where: { OR: [{ userId: ownerId }, ...(email ? [{ email }] : [])] },
+        select: { projectId: true }
+      });
+      const memberProjectIds = memberRows.map((m: any) => m.projectId);
       return await this.prisma.project.findMany({
-        where: { ownerId },
+        where: {
+          OR: [
+            { ownerId },
+            ...(memberProjectIds.length > 0 ? [{ id: { in: memberProjectIds } }] : [])
+          ]
+        },
         orderBy: { createdAt: "desc" }
       });
-    } catch {
-      return this.inMemory.listProjectsByOwner(ownerId);
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listProjectsByOwner(ownerId, email);
     }
   }
 
-  async createProject(name: string, ownerId: string, id?: string): Promise<ProjectRecord> {
+  async createProject(name: string, ownerId: string, id?: string, creatorEmail?: string): Promise<ProjectRecord> {
     try {
-      return await this.prisma.project.create({
+      const proj = await this.prisma.project.create({
         data: {
           id,
           name,
           ownerId
         }
       });
-    } catch {
-      return this.inMemory.createProject(name, ownerId, id);
+      if (creatorEmail) {
+        await (this.prisma as any).projectMember.upsert({
+          where: { projectId_email: { projectId: proj.id, email: creatorEmail } },
+          update: { userId: ownerId, role: "owner" },
+          create: { projectId: proj.id, userId: ownerId, email: creatorEmail, role: "owner" }
+        }).catch(() => {});
+      }
+      return proj;
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.createProject(name, ownerId, id, creatorEmail);
     }
   }
 
-  async createApiKey(projectId: string, keyHash: string, name: string): Promise<ApiKeyRecord> {
+  async createApiKey(projectId: string, keyHash: string, name: string, options?: CreateApiKeyOptions): Promise<ApiKeyRecord> {
     try {
-      return await this.prisma.apiKey.create({
-        data: { projectId, keyHash, name }
+      const keyType = options?.keyType || "sdk";
+      const scopes = options?.scopes || (keyType === "source" ? DEFAULT_SOURCE_SCOPES : DEFAULT_SDK_SCOPES);
+      const created = await (this.prisma as any).apiKey.create({
+        data: {
+          projectId,
+          keyHash,
+          publicId: options?.publicId || null,
+          maskedKey: options?.maskedKey || null,
+          keyType,
+          scopesJson: scopes,
+          allowedEnvironment: options?.allowedEnvironment || null,
+          expiresAt: options?.expiresAt || null,
+          rotatedFromId: options?.rotatedFromId || null,
+          name
+        }
       });
-    } catch {
-      return this.inMemory.createApiKey(projectId, keyHash, name);
+      await (this.prisma as any).credentialAudit.create({
+        data: {
+          projectId,
+          apiKeyId: created.id,
+          actorUserId: options?.actorUserId || null,
+          action: options?.rotatedFromId ? "rotated" : "created",
+          metadata: { keyType, scopes, allowedEnvironment: options?.allowedEnvironment || null }
+        }
+      }).catch(() => {});
+      return this.mapPrismaApiKey(created);
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.createApiKey(projectId, keyHash, name, options);
     }
   }
 
-  async revokeApiKey(projectId: string, keyId: string): Promise<boolean> {
+  async listApiKeys(projectId: string): Promise<ApiKeyRecord[]> {
+    try {
+      const rows = await (this.prisma as any).apiKey.findMany({
+        where: { projectId },
+        orderBy: { createdAt: "desc" }
+      });
+      return rows.map((r: any) => this.mapPrismaApiKey(r));
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listApiKeys(projectId);
+    }
+  }
+
+  async findApiKeyById(projectId: string, keyId: string): Promise<ApiKeyRecord | null> {
+    try {
+      const row = await (this.prisma as any).apiKey.findFirst({
+        where: { id: keyId, projectId }
+      });
+      return row ? this.mapPrismaApiKey(row) : null;
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.findApiKeyById(projectId, keyId);
+    }
+  }
+
+  async rotateApiKey(
+    projectId: string,
+    keyId: string,
+    replacement: { keyHash: string; publicId: string; maskedKey: string; name?: string; expiresAt?: Date | null },
+    actorUserId?: string
+  ): Promise<ApiKeyRecord | null> {
+    try {
+      const existing = await this.findApiKeyById(projectId, keyId);
+      if (!existing || existing.revokedAt) return null;
+      await this.revokeApiKey(projectId, keyId, actorUserId);
+      return await this.createApiKey(projectId, replacement.keyHash, replacement.name || `${existing.name} (rotated)`, {
+        publicId: replacement.publicId,
+        maskedKey: replacement.maskedKey,
+        keyType: existing.keyType || "sdk",
+        scopes: existing.scopes,
+        allowedEnvironment: existing.allowedEnvironment,
+        expiresAt: replacement.expiresAt !== undefined ? replacement.expiresAt : existing.expiresAt,
+        rotatedFromId: existing.id,
+        actorUserId
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.rotateApiKey(projectId, keyId, replacement, actorUserId);
+    }
+  }
+
+  async revokeApiKey(projectId: string, keyId: string, actorUserId?: string): Promise<boolean> {
     try {
       const res = await this.prisma.apiKey.updateMany({
         where: { id: keyId, projectId, revokedAt: null },
         data: { revokedAt: new Date() }
       });
+      if (res.count > 0) {
+        await (this.prisma as any).credentialAudit.create({
+          data: { projectId, apiKeyId: keyId, actorUserId: actorUserId || null, action: "revoked" }
+        }).catch(() => {});
+      }
       return res.count > 0;
-    } catch {
-      return this.inMemory.revokeApiKey(projectId, keyId);
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.revokeApiKey(projectId, keyId, actorUserId);
+    }
+  }
+
+  async listCredentialAudits(projectId: string): Promise<CredentialAuditRecord[]> {
+    try {
+      return await (this.prisma as any).credentialAudit.findMany({
+        where: { projectId },
+        orderBy: { createdAt: "desc" },
+        take: 50
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listCredentialAudits(projectId);
+    }
+  }
+
+  async registerServiceInstance(input: RegisterServiceInstanceInput): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord }> {
+    try {
+      const now = input.now || new Date();
+      const namespace = input.namespace || "default";
+      const service = await (this.prisma as any).service.upsert({
+        where: {
+          projectId_namespace_name_environment: {
+            projectId: input.projectId,
+            namespace,
+            name: input.serviceName,
+            environment: input.environment
+          }
+        },
+        update: {
+          latestRelease: input.release || undefined,
+          latestCommitSha: input.commitSha || undefined,
+          sdkVersion: input.sdkVersion || undefined,
+          lastSeenAt: now
+        },
+        create: {
+          projectId: input.projectId,
+          namespace,
+          name: input.serviceName,
+          environment: input.environment,
+          latestRelease: input.release || null,
+          latestCommitSha: input.commitSha || null,
+          sdkVersion: input.sdkVersion || "0.1.0",
+          firstSeenAt: now,
+          lastSeenAt: now
+        }
+      });
+      const instance = await (this.prisma as any).serviceInstance.upsert({
+        where: {
+          serviceId_instanceId: {
+            serviceId: service.id,
+            instanceId: input.instanceId
+          }
+        },
+        update: {
+          sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
+          sdkVersion: input.sdkVersion || "0.1.0",
+          runtimeJson: input.runtime || undefined,
+          release: input.release || undefined,
+          commitSha: input.commitSha || undefined,
+          lastHeartbeatAt: now
+        },
+        create: {
+          serviceId: service.id,
+          projectId: input.projectId,
+          instanceId: input.instanceId,
+          sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
+          sdkVersion: input.sdkVersion || "0.1.0",
+          runtimeJson: input.runtime || null,
+          release: input.release || null,
+          commitSha: input.commitSha || null,
+          registeredAt: now,
+          lastHeartbeatAt: now
+        }
+      });
+      return {
+        service,
+        instance: { ...instance, runtime: instance.runtimeJson }
+      };
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.registerServiceInstance(input);
+    }
+  }
+
+  async recordInstanceHeartbeat(input: {
+    projectId: string;
+    serviceName: string;
+    namespace?: string;
+    environment: string;
+    instanceId: string;
+    sdkVersion?: string;
+    release?: string;
+    commitSha?: string;
+    now?: Date;
+  }): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord } | null> {
+    try {
+      const now = input.now || new Date();
+      const namespace = input.namespace || "default";
+      const service = await (this.prisma as any).service.findUnique({
+        where: {
+          projectId_namespace_name_environment: {
+            projectId: input.projectId,
+            namespace,
+            name: input.serviceName,
+            environment: input.environment
+          }
+        }
+      });
+      if (!service) return null;
+      const existing = await (this.prisma as any).serviceInstance.findUnique({
+        where: {
+          serviceId_instanceId: {
+            serviceId: service.id,
+            instanceId: input.instanceId
+          }
+        }
+      });
+      if (!existing || existing.projectId !== input.projectId) return null;
+      const updatedService = await (this.prisma as any).service.update({
+        where: { id: service.id },
+        data: { lastSeenAt: now }
+      });
+      const updatedInstance = await (this.prisma as any).serviceInstance.update({
+        where: { id: existing.id },
+        data: {
+          lastHeartbeatAt: now,
+          sdkVersion: input.sdkVersion || existing.sdkVersion,
+          release: input.release || existing.release,
+          commitSha: input.commitSha || existing.commitSha
+        }
+      });
+      return {
+        service: updatedService,
+        instance: { ...updatedInstance, runtime: updatedInstance.runtimeJson }
+      };
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.recordInstanceHeartbeat(input);
+    }
+  }
+
+  async recordInstanceTelemetry(
+    projectId: string,
+    serviceName: string,
+    environment: string,
+    instanceId?: string,
+    now: Date = new Date()
+  ): Promise<void> {
+    try {
+      const service = await (this.prisma as any).service.findFirst({
+        where: { projectId, name: serviceName, environment }
+      });
+      if (service) {
+        await (this.prisma as any).service.update({
+          where: { id: service.id },
+          data: { lastSeenAt: now }
+        });
+        if (instanceId) {
+          await (this.prisma as any).serviceInstance.updateMany({
+            where: { serviceId: service.id, projectId, instanceId },
+            data: { lastTelemetryAt: now }
+          });
+        }
+      }
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      await this.inMemory.recordInstanceTelemetry(projectId, serviceName, environment, instanceId, now);
+    }
+  }
+
+  async listServicesByProject(projectId: string, environment?: string): Promise<ServiceRecord[]> {
+    try {
+      return await (this.prisma as any).service.findMany({
+        where: {
+          projectId,
+          ...(environment ? { environment } : {})
+        },
+        orderBy: { lastSeenAt: "desc" }
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listServicesByProject(projectId, environment);
+    }
+  }
+
+  async listInstancesByProject(projectId: string, environment?: string): Promise<ServiceInstanceRecord[]> {
+    try {
+      const rows = await (this.prisma as any).serviceInstance.findMany({
+        where: {
+          projectId,
+          ...(environment ? { service: { environment } } : {})
+        },
+        orderBy: { registeredAt: "desc" }
+      });
+      return rows.map((r: any) => ({ ...r, runtime: r.runtimeJson }));
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listInstancesByProject(projectId, environment);
     }
   }
 
   async updateProject(id: string, updates: Partial<ProjectRecord>): Promise<ProjectRecord | null> {
-    return this.inMemory.updateProject(id, updates);
+    try {
+      return await (this.prisma as any).project.update({
+        where: { id },
+        data: {
+          ...(updates.name !== undefined ? { name: updates.name } : {}),
+          ...(updates.environments !== undefined ? { environmentsJson: updates.environments } : {}),
+          ...(updates.retentionDays !== undefined ? { retentionDays: updates.retentionDays } : {})
+        }
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.updateProject(id, updates);
+    }
   }
 
   async deleteProject(id: string): Promise<boolean> {
-    return this.inMemory.deleteProject(id);
+    try {
+      await this.prisma.project.delete({ where: { id } });
+      return true;
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.deleteProject(id);
+    }
   }
 
   async listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]> {
-    return this.inMemory.listProjectMembers(projectId);
+    try {
+      return await (this.prisma as any).projectMember.findMany({
+        where: { projectId },
+        orderBy: { createdAt: "asc" }
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.listProjectMembers(projectId);
+    }
   }
 
-  async addProjectMember(projectId: string, email: string, role: "owner" | "admin" | "member" = "member"): Promise<ProjectMemberRecord> {
-    return this.inMemory.addProjectMember(projectId, email, role);
+  async addProjectMember(projectId: string, email: string, role: "owner" | "admin" | "member" = "member", userId?: string): Promise<ProjectMemberRecord> {
+    try {
+      return await (this.prisma as any).projectMember.upsert({
+        where: { projectId_email: { projectId, email } },
+        update: { role, ...(userId ? { userId } : {}) },
+        create: { projectId, email, role, userId: userId || null }
+      });
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
+      return this.inMemory.addProjectMember(projectId, email, role, userId);
+    }
   }
 
   async removeProjectMember(projectId: string, memberId: string): Promise<boolean> {
-    return this.inMemory.removeProjectMember(projectId, memberId);
+    try {
+      const target = await (this.prisma as any).projectMember.findFirst({ where: { id: memberId, projectId } });
+      if (!target) return false;
+      if (target.role === "owner") {
+        const ownerCount = await (this.prisma as any).projectMember.count({ where: { projectId, role: "owner" } });
+        if (ownerCount <= 1) throw new Error("Cannot remove the last owner of the project.");
+      }
+      await (this.prisma as any).projectMember.delete({ where: { id: memberId } });
+      return true;
+    } catch (err: any) {
+      if (err?.message?.includes("last owner")) throw err;
+      if (process.env.NODE_ENV === "production") throw err;
+      return this.inMemory.removeProjectMember(projectId, memberId);
+    }
   }
 
   async ingestSpans(spans: IngestSpanInput[]): Promise<SpanRecord[]> {
@@ -528,23 +1101,53 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
 
   async createIncident(data: CreateIncidentInput): Promise<IncidentRecord> {
     try {
-      return await this.prisma.incident.create({
+      if (data.eventId) {
+        const existingEvent = await (this.prisma as any).incident.findFirst({
+          where: { projectId: data.projectId, eventId: data.eventId }
+        });
+        if (existingEvent) {
+          return { ...existingEvent, deduplicated: true };
+        }
+      }
+      const existingFp = await (this.prisma as any).incident.findFirst({
+        where: { projectId: data.projectId, fingerprint: data.fingerprint }
+      });
+      if (existingFp) {
+        const updated = await (this.prisma as any).incident.update({
+          where: { id: existingFp.id },
+          data: {
+            occurrences: (existingFp.occurrences || 1) + (data.occurrences || 1),
+            lastSeenAt: data.occurredAt || new Date(),
+            ...(data.serviceName ? { serviceName: data.serviceName } : {}),
+            ...(data.instanceId ? { instanceId: data.instanceId } : {})
+          }
+        });
+        return { ...updated, deduplicated: false };
+      }
+      const created = await (this.prisma as any).incident.create({
         data: {
           projectId: data.projectId,
           fingerprint: data.fingerprint,
+          eventId: data.eventId || null,
           eventType: data.eventType,
           exceptionType: data.exceptionType,
           message: data.message,
           stackTrace: data.stackTrace,
           environment: data.environment,
           release: data.release,
+          serviceName: data.serviceName || (data.context?.tags as any)?.service || null,
+          instanceId: data.instanceId || (data.context?.instanceId as string) || null,
+          occurrences: data.occurrences || 1,
+          lastSeenAt: data.occurredAt,
           runtime: data.runtime as any,
           context: data.context as any,
           occurredAt: data.occurredAt,
           status: data.status || "unresolved"
         }
       });
-    } catch {
+      return { ...created, deduplicated: false };
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createIncident(data);
     }
   }
@@ -554,7 +1157,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
       return await this.prisma.incident.findUnique({
         where: { id }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findIncidentById(id);
     }
   }
@@ -577,7 +1181,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         orderBy: { occurredAt: "desc" },
         take: filters?.limit ?? 50
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listIncidents(filters);
     }
   }
@@ -597,7 +1202,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
           verificationMethod: "token"
         }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createWebsite(data);
     }
   }
@@ -605,7 +1211,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findWebsiteById(id: string): Promise<WebsiteRecord | null> {
     try {
       return await (this.prisma as any).website.findUnique({ where: { id } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findWebsiteById(id);
     }
   }
@@ -613,7 +1220,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findWebsiteByDomain(projectId: string, domain: string): Promise<WebsiteRecord | null> {
     try {
       return await (this.prisma as any).website.findFirst({ where: { projectId, domain } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findWebsiteByDomain(projectId, domain);
     }
   }
@@ -621,7 +1229,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async listWebsitesByProject(projectId: string): Promise<WebsiteRecord[]> {
     try {
       return await (this.prisma as any).website.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listWebsitesByProject(projectId);
     }
   }
@@ -632,7 +1241,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         where: { id },
         data: { verificationStatus: status, verifiedAt: verifiedAt || (status === "verified" ? new Date() : null) }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.updateWebsiteVerification(id, status, verifiedAt);
     }
   }
@@ -657,7 +1267,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
           pagesScanned: 0
         }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createWebsiteScan(data);
     }
   }
@@ -665,7 +1276,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findScanById(id: string): Promise<WebsiteScanRecord | null> {
     try {
       return await (this.prisma as any).websiteScan.findUnique({ where: { id } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findScanById(id);
     }
   }
@@ -673,7 +1285,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async listScansByWebsite(websiteId: string): Promise<WebsiteScanRecord[]> {
     try {
       return await (this.prisma as any).websiteScan.findMany({ where: { websiteId }, orderBy: { createdAt: "desc" } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listScansByWebsite(websiteId);
     }
   }
@@ -681,7 +1294,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async listScansByProject(projectId: string): Promise<WebsiteScanRecord[]> {
     try {
       return await (this.prisma as any).websiteScan.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listScansByProject(projectId);
     }
   }
@@ -692,7 +1306,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         where: { id },
         data: progress
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.updateScanProgress(id, progress);
     }
   }
@@ -709,7 +1324,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   }): Promise<ScannedPageRecord> {
     try {
       return await (this.prisma as any).scannedPage.create({ data });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createScannedPage(data);
     }
   }
@@ -717,7 +1333,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async listScannedPages(scanId: string): Promise<ScannedPageRecord[]> {
     try {
       return await (this.prisma as any).scannedPage.findMany({ where: { scanId }, orderBy: { scannedAt: "asc" } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listScannedPages(scanId);
     }
   }
@@ -742,7 +1359,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   }): Promise<ScanFindingRecord> {
     try {
       return await (this.prisma as any).scanFinding.create({ data });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createScanFinding(data);
     }
   }
@@ -750,7 +1368,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findScanFindingById(id: string): Promise<ScanFindingRecord | null> {
     try {
       return await (this.prisma as any).scanFinding.findUnique({ where: { id } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findScanFindingById(id);
     }
   }
@@ -766,7 +1385,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         },
         orderBy: { createdAt: "desc" }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.listScanFindings(scanId, filters);
     }
   }
@@ -777,7 +1397,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
         where: { id: findingId },
         data: { incidentId }
       });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.updateScanFindingIncident(findingId, incidentId);
     }
   }
@@ -791,7 +1412,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   }): Promise<ScanReportRecord> {
     try {
       return await (this.prisma as any).scanReport.create({ data });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.createScanReport(data);
     }
   }
@@ -799,7 +1421,8 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
   async findScanReportByScanId(scanId: string): Promise<ScanReportRecord | null> {
     try {
       return await (this.prisma as any).scanReport.findUnique({ where: { scanId } });
-    } catch {
+    } catch (error) {
+      if (process.env.NODE_ENV === "production") throw error;
       return this.inMemory.findScanReportByScanId(scanId);
     }
   }
@@ -874,6 +1497,10 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
   public analysisJobs: AnalysisJobRecord[] = [];
   public spans: SpanRecord[] = [];
   public projectMembers: ProjectMemberRecord[] = [];
+  public services: ServiceRecord[] = [];
+  public serviceInstances: ServiceInstanceRecord[] = [];
+  public credentialAudits: CredentialAuditRecord[] = [];
+  private seenEventIds = new Map<string, string>();
 
   constructor() {
     const devUser: UserRecord = {
@@ -887,19 +1514,37 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
       id: "proj_dev_testing",
       name: "TracePilot Demo Project",
       ownerId: "usr_dev_testing",
+      environments: ["production", "staging", "development"],
+      retentionDays: 30,
       createdAt: new Date(),
       updatedAt: new Date()
     };
     this.users.push(devUser);
     this.projects.push(devProj);
+    this.projectMembers.push({
+      id: "mem_dev_owner",
+      projectId: "proj_dev_testing",
+      userId: "usr_dev_testing",
+      email: "developer@tracepilot.dev",
+      role: "owner",
+      createdAt: new Date()
+    });
 
     const defaultKey = process.env.TRACEPILOT_API_KEY || "tp_dev_secret_key_demo123456789";
-    const defaultKeyHash = crypto.createHash("sha256").update(defaultKey.trim()).digest("hex");
+    const defaultKeyHash = hmacApiKey(defaultKey);
     this.apiKeys.push({
       id: "key_default_demo",
       projectId: "proj_dev_testing",
       keyHash: defaultKeyHash,
+      publicId: "demo1234",
+      maskedKey: `tp_dev_demo1234••••••••${defaultKey.slice(-4)}`,
+      keyType: "sdk",
+      scopes: [...DEFAULT_SDK_SCOPES],
+      allowedEnvironment: null,
       name: "Default Demo Key",
+      expiresAt: null,
+      lastUsedAt: null,
+      rotatedFromId: null,
       createdAt: new Date(),
       revokedAt: null
     });
@@ -933,46 +1578,295 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
     return null;
   }
 
+  async findApiKeyWithProject(rawApiKey: string): Promise<{ apiKey: ApiKeyRecord; project: ProjectRecord } | null> {
+    for (const k of this.apiKeys) {
+      if (verifyApiKeyHash(rawApiKey, k.keyHash)) {
+        const project = this.projects.find(p => p.id === k.projectId);
+        if (!project) return null;
+        return { apiKey: k, project };
+      }
+    }
+    return null;
+  }
+
+  async touchApiKeyLastUsed(keyId: string, now: Date = new Date()): Promise<void> {
+    const key = this.apiKeys.find(k => k.id === keyId);
+    if (key) {
+      key.lastUsedAt = now;
+    }
+  }
+
   async findProjectByIdAndOwner(projectId: string, ownerId: string): Promise<ProjectRecord | null> {
-    return this.projects.find(p => p.id === projectId && p.ownerId === ownerId) || null;
+    const access = await this.findProjectAccess(projectId, ownerId);
+    return access ? access.project : null;
   }
 
-  async listProjectsByOwner(ownerId: string): Promise<ProjectRecord[]> {
-    return this.projects.filter(p => p.ownerId === ownerId);
+  async findProjectAccess(
+    projectId: string,
+    userId: string,
+    email?: string
+  ): Promise<{ project: ProjectRecord; role: "owner" | "admin" | "member" } | null> {
+    const project = this.projects.find(p => p.id === projectId);
+    if (!project) return null;
+    if (project.ownerId === userId) return { project, role: "owner" };
+    const member = this.projectMembers.find(
+      m => m.projectId === projectId && ((userId && m.userId === userId) || (email && m.email === email))
+    );
+    if (!member) return null;
+    return { project, role: member.role };
   }
 
-  async createProject(name: string, ownerId: string, id?: string): Promise<ProjectRecord> {
+  async listProjectsByOwner(ownerId: string, email?: string): Promise<ProjectRecord[]> {
+    const memberProjectIds = new Set(
+      this.projectMembers
+        .filter(m => (ownerId && m.userId === ownerId) || (email && m.email === email))
+        .map(m => m.projectId)
+    );
+    return this.projects.filter(p => p.ownerId === ownerId || memberProjectIds.has(p.id));
+  }
+
+  async createProject(name: string, ownerId: string, id?: string, creatorEmail?: string): Promise<ProjectRecord> {
     const project: ProjectRecord = {
       id: id || `proj_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       name,
       ownerId,
+      environments: ["production", "staging", "development"],
+      retentionDays: 30,
       createdAt: new Date(),
       updatedAt: new Date()
     };
     this.projects.push(project);
+    const ownerUser = this.users.find(u => u.id === ownerId);
+    const resolvedEmail = creatorEmail || ownerUser?.email;
+    if (resolvedEmail) {
+      this.projectMembers.push({
+        id: `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        projectId: project.id,
+        userId: ownerId,
+        email: resolvedEmail,
+        role: "owner",
+        createdAt: new Date()
+      });
+    }
     return project;
   }
 
-  async createApiKey(projectId: string, keyHash: string, name: string): Promise<ApiKeyRecord> {
+  async createApiKey(projectId: string, keyHash: string, name: string, options?: CreateApiKeyOptions): Promise<ApiKeyRecord> {
+    const keyType: ApiKeyType = options?.keyType || "sdk";
+    const scopes = options?.scopes || (keyType === "source" ? [...DEFAULT_SOURCE_SCOPES] : [...DEFAULT_SDK_SCOPES]);
     const key: ApiKeyRecord = {
       id: `key_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       projectId,
       keyHash,
+      publicId: options?.publicId || null,
+      maskedKey: options?.maskedKey || null,
+      keyType,
+      scopes,
+      allowedEnvironment: options?.allowedEnvironment || null,
       name,
+      expiresAt: options?.expiresAt || null,
+      lastUsedAt: null,
+      rotatedFromId: options?.rotatedFromId || null,
       createdAt: new Date(),
       revokedAt: null
     };
     this.apiKeys.push(key);
+    this.credentialAudits.push({
+      id: `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      projectId,
+      apiKeyId: key.id,
+      actorUserId: options?.actorUserId || null,
+      action: options?.rotatedFromId ? "rotated" : "created",
+      metadata: { name, keyType, scopes, allowedEnvironment: key.allowedEnvironment },
+      createdAt: new Date()
+    });
     return key;
   }
 
-  async revokeApiKey(projectId: string, keyId: string): Promise<boolean> {
+  async listApiKeys(projectId: string): Promise<ApiKeyRecord[]> {
+    return this.apiKeys
+      .filter(k => k.projectId === projectId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }
+
+  async findApiKeyById(projectId: string, keyId: string): Promise<ApiKeyRecord | null> {
+    return this.apiKeys.find(k => k.id === keyId && k.projectId === projectId) || null;
+  }
+
+  async rotateApiKey(
+    projectId: string,
+    keyId: string,
+    replacement: { keyHash: string; publicId: string; maskedKey: string; name?: string; expiresAt?: Date | null },
+    actorUserId?: string
+  ): Promise<ApiKeyRecord | null> {
+    const existing = this.apiKeys.find(k => k.id === keyId && k.projectId === projectId && !k.revokedAt);
+    if (!existing) return null;
+    await this.revokeApiKey(projectId, keyId, actorUserId);
+    return this.createApiKey(projectId, replacement.keyHash, replacement.name || `${existing.name} (rotated)`, {
+      publicId: replacement.publicId,
+      maskedKey: replacement.maskedKey,
+      keyType: existing.keyType || "sdk",
+      scopes: existing.scopes,
+      allowedEnvironment: existing.allowedEnvironment,
+      expiresAt: replacement.expiresAt !== undefined ? replacement.expiresAt : existing.expiresAt,
+      rotatedFromId: existing.id,
+      actorUserId
+    });
+  }
+
+  async revokeApiKey(projectId: string, keyId: string, actorUserId?: string): Promise<boolean> {
     const key = this.apiKeys.find((k) => k.id === keyId && k.projectId === projectId && !k.revokedAt);
     if (key) {
       key.revokedAt = new Date();
+      this.credentialAudits.push({
+        id: `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        projectId,
+        apiKeyId: key.id,
+        actorUserId: actorUserId || null,
+        action: "revoked",
+        metadata: { name: key.name },
+        createdAt: new Date()
+      });
       return true;
     }
     return false;
+  }
+
+  async listCredentialAudits(projectId: string): Promise<CredentialAuditRecord[]> {
+    return this.credentialAudits
+      .filter(a => a.projectId === projectId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, 50);
+  }
+
+  async registerServiceInstance(input: RegisterServiceInstanceInput): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord }> {
+    const now = input.now || new Date();
+    const namespace = input.namespace || "default";
+    let service = this.services.find(
+      s =>
+        s.projectId === input.projectId &&
+        s.namespace === namespace &&
+        s.name === input.serviceName &&
+        s.environment === input.environment
+    );
+    if (!service) {
+      service = {
+        id: `svc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        projectId: input.projectId,
+        namespace,
+        name: input.serviceName,
+        environment: input.environment,
+        latestRelease: input.release || null,
+        latestCommitSha: input.commitSha || null,
+        sdkVersion: input.sdkVersion || "0.1.0",
+        firstSeenAt: now,
+        lastSeenAt: now
+      };
+      this.services.push(service);
+    } else {
+      if (input.release) service.latestRelease = input.release;
+      if (input.commitSha) service.latestCommitSha = input.commitSha;
+      if (input.sdkVersion) service.sdkVersion = input.sdkVersion;
+      service.lastSeenAt = now;
+    }
+
+    let instance = this.serviceInstances.find(
+      inst => inst.serviceId === service!.id && inst.instanceId === input.instanceId
+    );
+    if (!instance) {
+      instance = {
+        id: `inst_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        serviceId: service.id,
+        projectId: input.projectId,
+        instanceId: input.instanceId,
+        sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
+        sdkVersion: input.sdkVersion || "0.1.0",
+        runtime: input.runtime || null,
+        release: input.release || null,
+        commitSha: input.commitSha || null,
+        registeredAt: now,
+        lastHeartbeatAt: now,
+        lastTelemetryAt: null
+      };
+      this.serviceInstances.push(instance);
+    } else {
+      instance.lastHeartbeatAt = now;
+      instance.sdkName = input.sdkName || instance.sdkName;
+      instance.sdkVersion = input.sdkVersion || instance.sdkVersion;
+      if (input.runtime) instance.runtime = input.runtime;
+      if (input.release) instance.release = input.release;
+      if (input.commitSha) instance.commitSha = input.commitSha;
+    }
+    return { service, instance };
+  }
+
+  async recordInstanceHeartbeat(input: {
+    projectId: string;
+    serviceName: string;
+    namespace?: string;
+    environment: string;
+    instanceId: string;
+    sdkVersion?: string;
+    release?: string;
+    commitSha?: string;
+    now?: Date;
+  }): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord } | null> {
+    const now = input.now || new Date();
+    const namespace = input.namespace || "default";
+    const service = this.services.find(
+      s =>
+        s.projectId === input.projectId &&
+        s.namespace === namespace &&
+        s.name === input.serviceName &&
+        s.environment === input.environment
+    );
+    if (!service) return null;
+    const instance = this.serviceInstances.find(
+      inst => inst.serviceId === service.id && inst.projectId === input.projectId && inst.instanceId === input.instanceId
+    );
+    if (!instance) return null;
+    service.lastSeenAt = now;
+    instance.lastHeartbeatAt = now;
+    if (input.sdkVersion) instance.sdkVersion = input.sdkVersion;
+    if (input.release) instance.release = input.release;
+    if (input.commitSha) instance.commitSha = input.commitSha;
+    return { service, instance };
+  }
+
+  async recordInstanceTelemetry(
+    projectId: string,
+    serviceName: string,
+    environment: string,
+    instanceId?: string,
+    now: Date = new Date()
+  ): Promise<void> {
+    const service = this.services.find(
+      s => s.projectId === projectId && s.name === serviceName && s.environment === environment
+    );
+    if (service) {
+      service.lastSeenAt = now;
+      if (instanceId) {
+        const inst = this.serviceInstances.find(
+          i => i.serviceId === service.id && i.projectId === projectId && i.instanceId === instanceId
+        );
+        if (inst) inst.lastTelemetryAt = now;
+      }
+    }
+  }
+
+  async listServicesByProject(projectId: string, environment?: string): Promise<ServiceRecord[]> {
+    return this.services
+      .filter(s => s.projectId === projectId && (!environment || s.environment === environment))
+      .sort((a, b) => b.lastSeenAt.getTime() - a.lastSeenAt.getTime());
+  }
+
+  async listInstancesByProject(projectId: string, environment?: string): Promise<ServiceInstanceRecord[]> {
+    const allowedServiceIds = environment
+      ? new Set(this.services.filter(s => s.projectId === projectId && s.environment === environment).map(s => s.id))
+      : null;
+    return this.serviceInstances
+      .filter(inst => inst.projectId === projectId && (!allowedServiceIds || allowedServiceIds.has(inst.serviceId)))
+      .sort((a, b) => b.registeredAt.getTime() - a.registeredAt.getTime());
   }
 
   async updateProject(id: string, updates: Partial<ProjectRecord>): Promise<ProjectRecord | null> {
@@ -993,6 +1887,9 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
     this.spans = this.spans.filter((s) => s.projectId !== id);
     this.apiKeys = this.apiKeys.filter((k) => k.projectId !== id);
     this.projectMembers = this.projectMembers.filter((m) => m.projectId !== id);
+    this.services = this.services.filter((s) => s.projectId !== id);
+    this.serviceInstances = this.serviceInstances.filter((inst) => inst.projectId !== id);
+    this.credentialAudits = this.credentialAudits.filter((a) => a.projectId !== id);
     return true;
   }
 
@@ -1000,15 +1897,18 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
     return this.projectMembers.filter((m) => m.projectId === projectId);
   }
 
-  async addProjectMember(projectId: string, email: string, role: "owner" | "admin" | "member" = "member"): Promise<ProjectMemberRecord> {
+  async addProjectMember(projectId: string, email: string, role: "owner" | "admin" | "member" = "member", userId?: string): Promise<ProjectMemberRecord> {
     const existing = this.projectMembers.find((m) => m.projectId === projectId && m.email === email);
     if (existing) {
       existing.role = role;
+      if (userId) existing.userId = userId;
       return existing;
     }
+    const matchingUser = this.users.find(u => u.email === email);
     const member: ProjectMemberRecord = {
       id: `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       projectId,
+      userId: userId || matchingUser?.id,
       email,
       role,
       createdAt: new Date()
@@ -1032,16 +1932,31 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
   }
 
   async createIncident(data: CreateIncidentInput): Promise<IncidentRecord> {
-    // P3-B01: Incident Grouping & Deduplication
+    // Atomic idempotent deduplication by stable (projectId, eventId)
+    if (data.eventId) {
+      const eventKey = `${data.projectId}::${data.eventId}`;
+      const seenIncidentId = this.seenEventIds.get(eventKey);
+      if (seenIncidentId) {
+        const existingByEvent = this.incidents.find(i => i.id === seenIncidentId);
+        if (existingByEvent) {
+          return { ...existingByEvent, deduplicated: true };
+        }
+      }
+    }
+
+    // Group occurrences by deterministic (projectId, fingerprint)
     const existing = this.incidents.find(
-      (i) =>
-        i.projectId === data.projectId &&
-        (i.fingerprint === data.fingerprint || (data.eventId && i.eventId === data.eventId))
+      (i) => i.projectId === data.projectId && i.fingerprint === data.fingerprint
     );
     if (existing) {
       existing.occurrences = (existing.occurrences || 1) + (data.occurrences || 1);
       existing.lastSeenAt = data.occurredAt || new Date();
-      return existing;
+      if (data.serviceName) existing.serviceName = data.serviceName;
+      if (data.instanceId) existing.instanceId = data.instanceId;
+      if (data.eventId) {
+        this.seenEventIds.set(`${data.projectId}::${data.eventId}`, existing.id);
+      }
+      return { ...existing, deduplicated: false };
     }
 
     const incident: IncidentRecord = {
@@ -1054,6 +1969,8 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
       stackTrace: data.stackTrace || null,
       environment: data.environment,
       release: data.release,
+      serviceName: data.serviceName || (data.context?.tags as any)?.service || (data.context?.service as string) || null,
+      instanceId: data.instanceId || (data.context?.instanceId as string) || null,
       runtime: data.runtime,
       context: data.context || null,
       occurredAt: data.occurredAt,
@@ -1061,9 +1978,13 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
       occurrences: data.occurrences || 1,
       lastSeenAt: data.occurredAt,
       eventId: data.eventId || null,
+      deduplicated: false,
       createdAt: new Date()
     };
     this.incidents.push(incident);
+    if (data.eventId) {
+      this.seenEventIds.set(`${data.projectId}::${data.eventId}`, incident.id);
+    }
     return incident;
   }
 

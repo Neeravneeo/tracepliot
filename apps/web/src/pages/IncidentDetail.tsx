@@ -296,7 +296,7 @@ export default function IncidentDetail() {
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
                 <span style={{ color: 'var(--color-warm-granite)' }}>Coverage: {Math.round(coverage * 100)}%</span>
                 {lowCoverageGate && (
-                  <span className="badge" style={{ backgroundColor: 'rgba(239, 68, 68, 0.2)', color: '#ef4444', fontSize: 10 }}>
+                  <span className="badge" style={{ backgroundColor: 'rgba(239, 68, 68, 0.2)', color: 'var(--danger)', fontSize: 10 }}>
                     LOW COVERAGE GATE
                   </span>
                 )}
@@ -365,11 +365,11 @@ export default function IncidentDetail() {
               ) : (
                 <div className="empty-state" style={{ padding: 40, border: '1px dashed var(--color-ash-stroke)' }}>
                   <div style={{ fontFamily: 'var(--font-geist)', fontSize: 14, color: 'var(--color-warm-granite)', marginBottom: 16, lineHeight: 1.5 }}>
-                    No source code evidence ingested for this revision yet.<br/>
-                    Run the source code ingestion pipeline to index your codebase into TracePilot.
+                    Insufficient source evidence: no authorized source code has been indexed for project <code>{incident.projectId}</code>.<br/>
+                    AI diagnosis will explicitly report limited evidence instead of fabricating code references. Issue a <code>source</code>-type key in Settings and upload authorized chunks via:
                   </div>
                   <div style={{ fontFamily: 'var(--font-geist-mono)', fontSize: 12, background: 'rgba(0,0,0,0.4)', padding: '8px 16px', borderRadius: 6, color: 'var(--color-bone)' }}>
-                    tsx src/scripts/ingest-code.ts --projectId={incident.projectId} --dir=./src
+                    POST /api/v1/projects/{incident.projectId}/source-index
                   </div>
                 </div>
               )}

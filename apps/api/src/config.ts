@@ -8,6 +8,8 @@ export const ConfigSchema = z.object({
   PORT: z.coerce.number().default(4000),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   DATABASE_URL: z.string().optional(),
+  JWT_SECRET: z.string().optional(),
+  API_KEY_SECRET: z.string().optional(),
   TRACEPILOT_API_KEY: z.string().optional(),
   TRACEPILOT_ENDPOINT: z.string().url().default("http://localhost:4000"),
   PAUSE_AUTH: z.string().optional(),
@@ -42,6 +44,11 @@ export const ConfigSchema = z.object({
 }).superRefine((data, ctx) => {
   // Prevent auth bypass in production
   if (data.NODE_ENV === "production") {
+    for (const key of ["JWT_SECRET", "API_KEY_SECRET"] as const) {
+      if (!data[key] || data[key]!.trim().length < 32) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${key} must contain at least 32 characters in production.`, path: [key] });
+      }
+    }
     if (data.PAUSE_AUTH === "true" || data.DISABLE_AUTH === "true") {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

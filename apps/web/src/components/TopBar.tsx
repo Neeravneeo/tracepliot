@@ -1,13 +1,20 @@
-import { useState } from 'react';
-import { useLocation } from 'react-router-dom';
-import { Moon, Sun } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
+import { ArrowRight, Layers, Moon, Server, Sun } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
+import { useAppContext } from '../context/AppContext';
+import NavbarFilter from './NavbarFilter';
 
 export default function TopBar() {
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
-  const [environment, setEnvironment] = useState('production');
-  const [timeRange, setTimeRange] = useState('24h');
+  const {
+    projects,
+    currentProjectId,
+    setCurrentProjectId,
+    currentProject,
+    environment,
+    setEnvironment
+  } = useAppContext();
 
   // Derive current page title for breadcrumb
   const getPageTitle = () => {
@@ -22,48 +29,91 @@ export default function TopBar() {
   };
 
   const isDark = theme === 'dark';
+  const connectionState: string = currentProject?.connectionState || currentProject?.connectionSummary?.connectionState || 'awaiting';
+  const stateLabel =
+    connectionState === 'connected'
+      ? 'SDK CONNECTED'
+      : connectionState === 'delayed'
+        ? 'SDK DELAYED'
+        : connectionState === 'offline'
+          ? 'SDK OFFLINE'
+          : 'AWAITING SDK';
+  const stateColor =
+    connectionState === 'connected'
+      ? '#10B981'
+      : connectionState === 'delayed'
+        ? '#F59E0B'
+        : connectionState === 'offline'
+          ? '#EF4444'
+          : '#9194a1';
+
+  const envOptions = Array.from(
+    new Set([
+      ...(Array.isArray(currentProject?.environments) ? currentProject.environments : []),
+      'production',
+      'staging',
+      'development',
+      'test'
+    ])
+  );
 
   return (
     <header className="tp-topbar">
       <div className="tp-topbar-left">
-        <div className="tp-breadcrumb">
-          <span className="tp-breadcrumb-brand">TracePilot</span>
-          <span className="tp-breadcrumb-sep">/</span>
-          <span className="tp-breadcrumb-current">{getPageTitle()}</span>
-        </div>
+        <nav className="tp-breadcrumb tp-breadcrumb-badges" aria-label="Breadcrumb">
+          <ol>
+            <li>
+              <Link to="/dashboard" className="tp-breadcrumb-brand">TracePilot</Link>
+            </li>
+            <li aria-hidden="true"><ArrowRight size={14} /></li>
+            <li><span className="tp-breadcrumb-current" aria-current="page">{getPageTitle()}</span></li>
+          </ol>
+        </nav>
 
-        <div style={{ position: 'relative' }}>
-          <select
-            className="tp-select-pill"
-            value={environment}
-            onChange={(e) => setEnvironment(e.target.value)}
-            aria-label="Select Environment"
-          >
-            <option value="production">PRODUCTION</option>
-            <option value="staging">STAGING</option>
-            <option value="development">DEVELOPMENT</option>
-          </select>
-        </div>
+        <NavbarFilter
+          label="Project"
+          value={currentProjectId ?? ''}
+          options={projects.map(({ id, name }) => ({ value: id, label: name }))}
+          icon={Layers}
+          onChange={setCurrentProjectId}
+          emptyLabel="NO PROJECTS"
+        />
+        <NavbarFilter
+          label="Environment"
+          value={environment}
+          options={[
+            { value: 'all', label: 'ALL ENVIRONMENTS' },
+            ...envOptions.filter((env) => env !== 'all').map((env) => ({ value: env, label: env.toUpperCase() })),
+          ]}
+          icon={Server}
+          onChange={setEnvironment}
+          emptyLabel={environment.toUpperCase()}
+        />
       </div>
 
       <div className="tp-topbar-right">
-        <div className="tp-live-pill">
-          <span className="tp-live-dot"></span>
-          <span>LIVE</span>
-        </div>
-
-        <div style={{ position: 'relative' }}>
-          <select
-            className="tp-select-pill"
-            value={timeRange}
-            onChange={(e) => setTimeRange(e.target.value)}
-            aria-label="Select Time Range"
-          >
-            <option value="1h">LAST 1 HOUR</option>
-            <option value="24h">LAST 24 HOURS</option>
-            <option value="7d">LAST 7 DAYS</option>
-            <option value="30d">LAST 30 DAYS</option>
-          </select>
+        <div
+          className="tp-live-pill"
+          role="status"
+          style={{
+            borderColor: `${stateColor}44`,
+            color: stateColor
+          }}
+          title={
+            currentProject
+              ? `${currentProject.connectedInstances ?? 0}/${currentProject.instanceCount ?? 0} instances connected`
+              : 'No connected instances yet'
+          }
+        >
+          <span
+            className="tp-live-dot"
+            style={{
+              backgroundColor: stateColor,
+              boxShadow: connectionState === 'connected' ? `0 0 8px ${stateColor}` : 'none',
+              animation: connectionState === 'connected' ? undefined : 'none'
+            }}
+          ></span>
+          <span>{stateLabel}</span>
         </div>
 
         <button

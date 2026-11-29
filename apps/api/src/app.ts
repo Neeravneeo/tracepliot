@@ -1,10 +1,17 @@
 import express, { Express } from "express";
 import cors from "cors";
-import { requireApiKey, requireUserAuth } from "./middleware/auth";
+import { createRequireApiKey, requireUserAuth } from "./middleware/auth";
 import { validateBody } from "./middleware/validate";
 import { IngestEventSchema } from "./schemas/ingest.schema";
 import { UploadTraceSchema } from "./schemas/upload.schema";
 import { ingestEventHandler } from "./controllers/ingest.controller";
+import {
+  registerSdkHandler,
+  heartbeatSdkHandler,
+  listProjectServicesHandler,
+  getProjectOverviewHandler,
+  authorizeSourceIndexHandler
+} from "./controllers/sdk.controller";
 import {
   listIncidentsHandler,
   getIncidentByIdHandler,
@@ -33,7 +40,9 @@ import {
   listProjectsHandler,
   getProjectByIdHandler,
   updateProjectHandler,
+  listApiKeysHandler,
   createApiKeyHandler,
+  rotateApiKeyHandler,
   revokeApiKeyHandler,
   listProjectMembersHandler,
   addProjectMemberHandler,
@@ -74,7 +83,8 @@ export function createApp(): Express {
     max: 120
   });
 
-  app.use(cors({ origin: [/^http:\/\/localhost:\d+$/, /^http:\/\/127\.0\.0\.1:\d+$/] }));
+  const allowedOrigins = (process.env.CORS_ORIGINS || "").split(",").map(origin => origin.trim()).filter(Boolean);
+  app.use(cors({ origin: [/^http:\/\/localhost:\d+$/, /^http:\/\/127\.0\.0\.1:\d+$/, ...allowedOrigins] }));
   app.use(express.json({ limit: "1mb" }));
 
   // Correlation ID and structured tracing metadata middleware (P4-C01)
@@ -144,11 +154,25 @@ export function createApp(): Express {
 </html>`);
   });
 
+  // Protected SDK Registration & Heartbeat endpoints (SDK uses API Key)
+  app.post(
+    "/api/v1/sdk/register",
+    ingestRateLimiter,
+    createRequireApiKey("sdk:register", "sdk"),
+    registerSdkHandler
+  );
+  app.post(
+    "/api/v1/sdk/heartbeat",
+    ingestRateLimiter,
+    createRequireApiKey("sdk:heartbeat", "sdk"),
+    heartbeatSdkHandler
+  );
+
   // Protected Ingestion endpoint (SDK uses API Key)
   app.post(
     "/api/v1/ingest/events",
     ingestRateLimiter,
-    requireApiKey,
+    createRequireApiKey("ingest:events", "sdk"),
     validateBody(IngestEventSchema),
     ingestEventHandler
   );
@@ -158,8 +182,9 @@ export function createApp(): Express {
     "/api/v1/traces/spans",
     ingestRateLimiter,
     (req, res, next) => {
-      if (req.headers["x-api-key"] || (!req.headers.authorization && !req.user)) {
-        return requireApiKey(req, res, next);
+      const authHeader = String(req.headers.authorization || "");
+      if (req.headers["x-api-key"] || authHeader.startsWith("Bearer tp_") || !authHeader) {
+        return createRequireApiKey("ingest:traces", "sdk")(req, res, next);
       }
       return requireUserAuth(req, res, next);
     },
@@ -183,13 +208,30 @@ export function createApp(): Express {
   app.get("/api/v1/projects", requireUserAuth, listProjectsHandler);
   app.get("/api/v1/projects/:projectId", requireUserAuth, getProjectByIdHandler);
   app.patch("/api/v1/projects/:projectId", requireUserAuth, updateProjectHandler);
+  app.get("/api/v1/projects/:projectId/keys", requireUserAuth, listApiKeysHandler);
   app.post("/api/v1/projects/:projectId/keys", requireUserAuth, createApiKeyHandler);
+  app.post("/api/v1/projects/:projectId/keys/:keyId/rotate", requireUserAuth, rotateApiKeyHandler);
   app.delete("/api/v1/projects/:projectId/keys/:keyId", requireUserAuth, revokeApiKeyHandler);
   app.delete("/api/v1/projects/:projectId", requireUserAuth, deleteProjectHandler);
   app.get("/api/v1/projects/:projectId/members", requireUserAuth, listProjectMembersHandler);
   app.post("/api/v1/projects/:projectId/members", requireUserAuth, addProjectMemberHandler);
   app.delete("/api/v1/projects/:projectId/members/:memberId", requireUserAuth, removeProjectMemberHandler);
   app.get("/api/v1/projects/:projectId/onboarding", requireUserAuth, getProjectOnboardingHandler);
+  app.get("/api/v1/projects/:projectId/services", requireUserAuth, listProjectServicesHandler);
+  app.get("/api/v1/projects/:projectId/overview", requireUserAuth, getProjectOverviewHandler);
+
+  // Authorized Source Indexing (Separate source credential OR Owner/Admin session — rejects SDK keys)
+  app.post(
+    "/api/v1/projects/:projectId/source-index",
+    (req, res, next) => {
+      const authHeader = String(req.headers.authorization || "");
+      if (req.headers["x-api-key"] || authHeader.startsWith("Bearer tp_")) {
+        return createRequireApiKey("ingest:source", "source")(req, res, next);
+      }
+      return requireUserAuth(req, res, next);
+    },
+    authorizeSourceIndexHandler
+  );
 
   // Protected Incident queries & Aggregates (Dashboard uses User Token)
   app.post("/api/v1/incidents/upload", requireUserAuth, validateBody(UploadTraceSchema), uploadIncidentHandler);

@@ -1,0 +1,10 @@
+{
+  "name": "tracepilot-external-fixture-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated external fixture app verifying tarball installation of @neeravgoyal/tracepilot-sdk",
+  "dependencies": {
+    "@neeravgoyal/tracepilot-sdk": "file:../../packages/sdk/neeravgoyal-tracepilot-sdk-0.1.0.tgz"
+  }
+}

@@ -23,20 +23,28 @@ export async function ingestSpansHandler(req: Request, res: Response): Promise<v
   try {
     let projectId: string | undefined;
 
-    const apiKey = (req as any).apiKey;
-    if (apiKey) {
-      projectId = apiKey.projectId;
+    const apiKey = req.apiKey;
+    const reqProject = req.project;
+    if (apiKey && reqProject) {
+      projectId = reqProject.id;
     } else if (req.user) {
       projectId = (req.body?.projectId as string) || (req.query?.projectId as string);
       if (!projectId) {
         const repo = getRepository();
-        const projects = await repo.listProjectsByOwner(req.user.id);
+        const projects = await repo.listProjectsByOwner(req.user.id, req.user.email);
         if (projects.length > 0) {
           projectId = projects[0].id;
         }
+      } else {
+        const repo = getRepository();
+        const access = await repo.findProjectAccess(projectId, req.user.id, req.user.email);
+        if (!access && !isAuthPaused()) {
+          res.status(403).json({ error: "Forbidden", message: "Not authorized to ingest spans for this project." });
+          return;
+        }
       }
     } else if (isAuthPaused()) {
-      projectId = (req.body?.projectId as string) || "proj_dev_testing";
+      projectId = reqProject?.id || (req.body?.projectId as string) || "proj_dev_testing";
     }
 
     if (!projectId) {
@@ -117,6 +125,16 @@ export async function ingestSpansHandler(req: Request, res: Response): Promise<v
     const repo = getRepository();
     const inserted = await repo.ingestSpans(validSpans);
 
+    const seenServices = new Set<string>();
+    const env = typeof req.body?.environment === "string" ? req.body.environment : "production";
+    const instanceId = typeof req.body?.instanceId === "string" ? req.body.instanceId : undefined;
+    for (const s of validSpans) {
+      if (!seenServices.has(s.serviceName)) {
+        seenServices.add(s.serviceName);
+        await repo.recordInstanceTelemetry(projectId, s.serviceName, env, instanceId, new Date());
+      }
+    }
+
     res.status(201).json({
       status: "accepted",
       count: inserted.length
@@ -134,13 +152,13 @@ export async function listTracesHandler(req: Request, res: Response): Promise<vo
     let projectId = req.query.projectId as string | undefined;
 
     if (projectId) {
-      const project = await repo.findProjectByIdAndOwner(projectId, user.id);
-      if (!project && !isAuthPaused()) {
+      const access = await repo.findProjectAccess(projectId, user.id, user.email);
+      if (!access && !isAuthPaused()) {
         res.status(403).json({ error: "Forbidden", message: "Not authorized for this project." });
         return;
       }
     } else {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       if (projects.length === 0) {
         res.json({ data: [], total: 0 });
         return;
@@ -177,7 +195,7 @@ export async function getTraceByIdHandler(req: Request, res: Response): Promise<
     let projectId = req.query.projectId as string | undefined;
 
     if (!projectId) {
-      const projects = await repo.listProjectsByOwner(user.id);
+      const projects = await repo.listProjectsByOwner(user.id, user.email);
       if (projects.length === 0 && !isAuthPaused()) {
         res.status(404).json({ error: "NotFound", message: "Trace not found." });
         return;
@@ -199,8 +217,8 @@ export async function getTraceByIdHandler(req: Request, res: Response): Promise<
       return;
     }
 
-    const project = await repo.findProjectByIdAndOwner(projectId, user.id);
-    if (!project && !isAuthPaused()) {
+    const access = await repo.findProjectAccess(projectId, user.id, user.email);
+    if (!access && !isAuthPaused()) {
       res.status(403).json({ error: "Forbidden", message: "Not authorized to access trace for this project." });
       return;
     }

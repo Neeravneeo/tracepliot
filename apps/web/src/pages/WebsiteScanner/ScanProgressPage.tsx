@@ -1,231 +1,148 @@
 import { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { RefreshCw, XCircle, CheckCircle2, AlertTriangle, ArrowRight, Activity } from 'lucide-react';
+import { Link, useParams } from 'react-router-dom';
+import { Activity, ArrowLeft, ArrowRight, CircleAlert, CircleCheck, CircleStop, Clock3, Globe } from 'lucide-react';
 import { fetchApi } from '../../api';
+import './scan-progress.css';
 
 interface ProgressData {
-  scanId: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
   pagesDiscovered: number;
   pagesScanned: number;
   currentUrl?: string;
-  healthScore?: number | null;
   errorSummary?: string;
 }
 
+const statuses = {
+  loading: { title: 'Loading scan', label: 'Connecting', icon: Clock3 },
+  pending: { title: 'Scan queued', label: 'Queued', icon: Clock3 },
+  running: { title: 'Website scan in progress', label: 'Running', icon: Activity },
+  completed: { title: 'Website audit complete', label: 'Completed', icon: CircleCheck },
+  failed: { title: 'Website scan failed', label: 'Failed', icon: CircleAlert },
+  cancelled: { title: 'Website scan cancelled', label: 'Cancelled', icon: CircleStop },
+};
+
+const scannerPath = '/dashboard/website-scanner';
+const dotCount = 50;
+
 export default function ScanProgressPage() {
   const { scanId } = useParams<{ scanId: string }>();
-  const navigate = useNavigate();
+  return scanId ? <ScanProgress key={scanId} scanId={scanId} /> : null;
+}
+
+function ScanProgress({ scanId }: { scanId: string }) {
   const [data, setData] = useState<ProgressData | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [cancelState, setCancelState] = useState<'idle' | 'sending' | 'requested'>('idle');
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!scanId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
 
-    let timerId: any = null;
-    let failureCount = 0;
-
-    const poll = async () => {
+    async function poll() {
       try {
-        const res = await fetchApi(`/website-scans/${scanId}/progress`);
-        if (res.success && res.data) {
-          setData(res.data);
-          failureCount = 0;
-          if (res.data.status === 'completed' || res.data.status === 'failed' || res.data.status === 'cancelled') {
-            return;
-          }
-        }
-      } catch (err: any) {
-        failureCount++;
-        setError(err.message);
+        const response = await fetchApi(`/website-scans/${scanId}/progress`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (!response.success || !response.data) throw new Error('Could not read scan progress.');
+        const progress: ProgressData = response.data;
+        setData(progress);
+        setPollError(null);
+        failures = 0;
+        if (progress.status !== 'pending' && progress.status !== 'running') return;
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setPollError(error instanceof Error ? error.message : 'Could not read scan progress.');
+        failures += 1;
       }
+      timer = setTimeout(poll, Math.min(10000, 1500 * 1.5 ** failures));
+    }
 
-      const backoffMs = Math.min(10000, 1500 * Math.pow(1.5, Math.min(failureCount, 5)));
-      timerId = setTimeout(poll, backoffMs);
-    };
-
-    poll();
-
+    void poll();
     return () => {
-      if (timerId) clearTimeout(timerId);
+      controller.abort();
+      clearTimeout(timer);
     };
   }, [scanId]);
 
-  const handleCancel = async () => {
-    if (!scanId) return;
-    setCancelling(true);
+  async function cancelScan() {
+    setCancelState('sending');
+    setCancelError(null);
     try {
-      await fetchApi(`/website-scans/${scanId}/cancel`, { method: 'POST' });
-    } catch {
-      // Ignore
-    } finally {
-      setCancelling(false);
+      const response = await fetchApi(`/website-scans/${scanId}/cancel`, { method: 'POST' });
+      if (!response.success) throw new Error(response.message || 'Could not request cancellation.');
+      setCancelState('requested');
+    } catch (error) {
+      setCancelError(error instanceof Error ? error.message : 'Could not request cancellation.');
+      setCancelState('idle');
     }
-  };
+  }
 
-  const pagesScanned = data?.pagesScanned ?? 0;
-  const pagesDiscovered = Math.max(1, data?.pagesDiscovered ?? 1);
-  const percent = Math.min(100, Math.round((pagesScanned / pagesDiscovered) * 100));
+  const status = data?.status ?? 'loading';
+  const { title, label, icon: StatusIcon } = statuses[status];
+  const active = status === 'running' || status === 'pending';
+  const scanned = data?.pagesScanned ?? 0;
+  const discovered = data?.pagesDiscovered ?? 0;
+  const progress = discovered > 0 ? Math.min(100, Math.round(100 * scanned / discovered)) : undefined;
+  const filledDots = progress === undefined ? 0 : Math.floor(progress * dotCount / 100);
 
   return (
-    <div style={{ maxWidth: 800, margin: '40px auto', padding: '0 16px' }}>
-      <div style={{
-        backgroundColor: '#1e293b',
-        border: '1px solid #334155',
-        borderRadius: 16,
-        padding: '36px',
-        boxShadow: '0 8px 32px rgba(0, 0, 0, 0.4)'
-      }}>
-        {/* Status Header */}
-        <div style={{ textAlign: 'center', marginBottom: 28 }}>
-          <div style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: 64,
-            height: 64,
-            borderRadius: '50%',
-            backgroundColor: data?.status === 'completed' ? '#065f46' : data?.status === 'failed' ? '#7f1d1d' : '#1e3a8a',
-            color: data?.status === 'completed' ? '#34d399' : data?.status === 'failed' ? '#f87171' : '#60a5fa',
-            marginBottom: 16
-          }}>
-            {data?.status === 'completed' ? (
-              <CheckCircle2 size={36} />
-            ) : data?.status === 'failed' ? (
-              <AlertTriangle size={36} />
-            ) : (
-              <RefreshCw size={32} className="animate-spin" />
-            )}
-          </div>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#f8fafc' }}>
-            {data?.status === 'completed'
-              ? 'Audit Complete!'
-              : data?.status === 'failed'
-              ? 'Scan Encountered An Error'
-              : data?.status === 'cancelled'
-              ? 'Scan Cancelled'
-              : 'Automated Browser Scan In Progress...'}
-          </h2>
-          <p style={{ margin: '8px 0 0', color: '#94a3b8', fontSize: 14 }}>
-            Scan ID: <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>{scanId}</span>
-          </p>
-          {data?.errorSummary && (
-            <p style={{ margin: '8px 0 0', color: '#f87171', fontSize: 13, background: 'rgba(239, 68, 68, 0.1)', padding: '6px 12px', borderRadius: 6 }}>
-              {data.errorSummary}
-            </p>
-          )}
-          {error && (
-            <p style={{ margin: '8px 0 0', color: '#f87171', fontSize: 13 }}>
-              {error}
-            </p>
-          )}
+    <section className="scan-monitor" aria-labelledby="scan-monitor-title" data-status={status}>
+      <header className="scan-monitor-header">
+        <span className="scan-monitor-icon"><StatusIcon size={23} aria-hidden="true" /></span>
+        <div>
+          <h1 id="scan-monitor-title">{title}</h1>
+          <p>Scan ID <code>{scanId}</code></p>
         </div>
+        <span className="scan-monitor-status" role="status">{label}</span>
+      </header>
 
-        {/* Progress Bar */}
-        <div style={{ marginBottom: 28 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: '#cbd5e1', marginBottom: 8 }}>
-            <span>Testing & crawling discovered pages...</span>
-            <span style={{ fontWeight: 600 }}>{pagesScanned} of {pagesDiscovered} pages ({percent}%)</span>
+      <div className="scan-monitor-chart">
+        <div className="scan-monitor-metric">
+          <div>
+            <h2>Pages audited</h2>
+            <p>{scanned} of {discovered} discovered</p>
           </div>
-          <div style={{
-            height: 10,
-            backgroundColor: '#0f172a',
-            borderRadius: 5,
-            overflow: 'hidden'
-          }}>
-            <div style={{
-              height: '100%',
-              width: `${percent}%`,
-              background: 'linear-gradient(90deg, #3b82f6, #8b5cf6)',
-              transition: 'width 0.4s ease'
-            }} />
-          </div>
+          <strong>{progress === undefined ? '—' : `${progress}%`}</strong>
         </div>
-
-        {/* Live Inspecting Feed */}
-        {data?.status === 'running' && (
-          <div style={{
-            backgroundColor: '#0f172a',
-            border: '1px solid #334155',
-            borderRadius: 8,
-            padding: '14px 16px',
-            marginBottom: 28,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 12
-          }}>
-            <Activity size={18} color="#38bdf8" className="animate-pulse" />
-            <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              <span style={{ fontSize: 12, color: '#64748b', display: 'block' }}>Auditing URL:</span>
-              <span style={{ fontSize: 13, color: '#f1f5f9', fontFamily: 'monospace' }}>
-                {data.currentUrl || 'Initializing Chromium engine...'}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Actions / CTA */}
-        <div style={{ display: 'flex', justifyContent: 'center', gap: 12 }}>
-          {data?.status === 'completed' ? (
-            <button
-              onClick={() => navigate(`/dashboard/website-scanner/reports/${scanId}`)}
-              style={{
-                backgroundColor: '#10b981',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px 24px',
-                fontSize: 14,
-                fontWeight: 600,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                boxShadow: '0 4px 14px rgba(16, 185, 129, 0.4)'
-              }}
-            >
-              View Full Health Report <ArrowRight size={16} />
-            </button>
-          ) : data?.status === 'running' || data?.status === 'pending' ? (
-            <button
-              onClick={handleCancel}
-              disabled={cancelling}
-              style={{
-                backgroundColor: 'transparent',
-                color: '#ef4444',
-                border: '1px solid #ef4444',
-                borderRadius: 8,
-                padding: '10px 20px',
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6
-              }}
-            >
-              <XCircle size={16} /> Cancel Scan
-            </button>
-          ) : (
-            <button
-              onClick={() => navigate('/dashboard/website-scanner')}
-              style={{
-                backgroundColor: '#3b82f6',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px 24px',
-                fontSize: 14,
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
-            >
-              Back to Website Scanner
-            </button>
-          )}
+        <div
+          className="scan-monitor-dots"
+          role="progressbar"
+          aria-label="Pages audited"
+          aria-valuenow={progress}
+          aria-valuetext={progress === undefined ? 'Page total unavailable' : `${scanned} of ${discovered} pages audited`}
+        >
+          {Array.from({ length: dotCount }, (_, index) => (
+            <span key={index} aria-hidden="true" data-filled={index < filledDots} />
+          ))}
         </div>
       </div>
-    </div>
+
+      {status === 'running' && (
+        <div className="scan-monitor-target">
+          <Globe size={18} aria-hidden="true" />
+          <div><span>Auditing URL</span><code>{data?.currentUrl || 'Discovering pages…'}</code></div>
+        </div>
+      )}
+
+      {data?.errorSummary && <p className="scan-monitor-error" role="alert">{data.errorSummary}</p>}
+      {pollError && <p className="scan-monitor-error" role="alert">Couldn’t refresh progress. Retrying. {pollError}</p>}
+      {active && cancelError && <p className="scan-monitor-error" role="alert">{cancelError}</p>}
+
+      <footer className="scan-monitor-footer">
+        <Link className="scan-monitor-back" to={scannerPath}><ArrowLeft size={15} aria-hidden="true" /> Website Scanner</Link>
+        {status === 'completed' && (
+          <Link className="scan-monitor-report" to={`${scannerPath}/reports/${scanId}`}>
+            View health report <ArrowRight size={16} aria-hidden="true" />
+          </Link>
+        )}
+        {active && (
+          <button className="scan-monitor-cancel" type="button" onClick={cancelScan} disabled={cancelState !== 'idle'}>
+            <span className="scan-monitor-cancel-icon"><CircleStop size={17} aria-hidden="true" /></span>
+            {cancelState === 'requested' ? 'Cancellation requested' : cancelState === 'sending' ? 'Requesting cancellation…' : 'Cancel scan'}
+          </button>
+        )}
+      </footer>
+    </section>
   );
 }

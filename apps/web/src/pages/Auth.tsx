@@ -44,7 +44,7 @@ export const Auth = () => {
         <div className="auth-brand">TracePilot</div>
         
         <div className="auth-header">
-          <h1 className="auth-title">Welcome back</h1>
+          <h1 className="auth-title">{isLogin ? 'Welcome back' : 'Create an account'}</h1>
           <p className="auth-subtitle">
             {isLogin ? 'Sign in to TracePilot to continue.' : 'Create a TracePilot account to continue.'}
           </p>
@@ -58,7 +58,7 @@ export const Auth = () => {
             padding: '12px 16px',
             marginBottom: 20,
             fontSize: 13,
-            color: '#38bdf8'
+            color: 'var(--text-primary)'
           }}>
             <div style={{ fontWeight: 600, marginBottom: 4 }}>🧪 Testing Mode: Auth Paused</div>
             <div style={{ color: 'var(--color-pale-stone)', marginBottom: 10 }}>
@@ -70,7 +70,7 @@ export const Auth = () => {
               style={{
                 width: '100%',
                 padding: '8px 12px',
-                background: '#0284c7',
+                background: 'var(--action)',
                 color: '#fff',
                 border: 'none',
                 borderRadius: 6,
@@ -92,9 +92,9 @@ export const Auth = () => {
 
         <form onSubmit={handleSubmit} className="auth-form">
           <div className="form-group">
-            <label className="form-label">Email address</label>
+            <label className="form-label" htmlFor="auth-email">Email address</label>
             <input
-              type="email"
+              id="auth-email" autoComplete="email" type="email"
               required
               value={email}
               onChange={e => setEmail(e.target.value)}
@@ -103,9 +103,9 @@ export const Auth = () => {
           </div>
           
           <div className="form-group">
-            <label className="form-label">Password</label>
+            <label className="form-label" htmlFor="auth-password">Password</label>
             <input
-              type="password"
+              id="auth-password" autoComplete={isLogin ? "current-password" : "new-password"} type="password"
               required
               value={password}
               onChange={e => setPassword(e.target.value)}

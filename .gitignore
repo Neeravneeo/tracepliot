@@ -50,3 +50,5 @@ yarn-error.log*
 *.db
 *.sqlite
 data/
+.reanimate/
+.neon

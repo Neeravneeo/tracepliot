@@ -94,6 +94,12 @@ describe("P2-C01 - P2-C03: Authorized Retrieval, Git Metadata & Regression", () 
     expect(deployMeta.environment).toBe("staging");
   });
 
+  it("rejects a commit value containing shell commands", () => {
+    const result = gitMetadataService.extractMetadata({ repoPath: process.cwd(), commitSha: "abc; echo injected" });
+    expect(result.signalsAvailable.gitCommit).toBe(false);
+    expect(result.unavailableReasons.git).toBeDefined();
+  });
+
   it("P2-C03: Retrieval regression: empty results handling and strict tenant isolation", async () => {
     const incidentB: IncidentRecord = {
       id: "inc_test_b",

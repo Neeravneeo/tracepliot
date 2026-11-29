@@ -17,7 +17,7 @@ function safeFormatDistance(dateValue: any) {
 }
 
 export default function Incidents() {
-  const { incidents: initialIncidents, loading: contextLoading, error, retry } = useAppContext();
+  const { incidents: initialIncidents, currentProjectId, environment: globalEnv, loading: contextLoading, error, retry } = useAppContext();
   const navigate = useNavigate();
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
 
@@ -33,12 +33,23 @@ export default function Incidents() {
   useEffect(() => {
     let isMounted = true;
     async function fetchFiltered() {
+      if (!currentProjectId) {
+        if (isMounted) setFilteredIncidents([]);
+        return;
+      }
       setIsFetching(true);
       try {
         const params = new URLSearchParams();
+        params.append('projectId', currentProjectId);
         if (search.trim()) params.append('search', search.trim());
         if (statusFilter !== 'ALL') params.append('status', statusFilter.toLowerCase());
-        if (environmentFilter !== 'ALL') params.append('environment', environmentFilter.toLowerCase());
+        const effectiveEnv =
+          environmentFilter !== 'ALL'
+            ? environmentFilter.toLowerCase()
+            : globalEnv && globalEnv !== 'all'
+            ? globalEnv.toLowerCase()
+            : '';
+        if (effectiveEnv) params.append('environment', effectiveEnv);
         if (serviceFilter !== 'ALL') params.append('service', serviceFilter);
         params.append('limit', '50');
 
@@ -60,17 +71,23 @@ export default function Incidents() {
         result = result.filter(i =>
           (i.message && i.message.toLowerCase().includes(q)) ||
           (i.exceptionType && i.exceptionType.toLowerCase().includes(q)) ||
-          (i.service && i.service.toLowerCase().includes(q))
+          ((i.serviceName || i.service) && (i.serviceName || i.service).toLowerCase().includes(q))
         );
       }
       if (statusFilter !== 'ALL') {
         result = result.filter(i => (i.status || 'open').toLowerCase() === statusFilter.toLowerCase());
       }
-      if (environmentFilter !== 'ALL') {
-        result = result.filter(i => (i.environment || 'production').toLowerCase() === environmentFilter.toLowerCase());
+      const effectiveEnvFallback =
+        environmentFilter !== 'ALL'
+          ? environmentFilter.toLowerCase()
+          : globalEnv && globalEnv !== 'all'
+          ? globalEnv.toLowerCase()
+          : '';
+      if (effectiveEnvFallback) {
+        result = result.filter(i => (i.environment || 'production').toLowerCase() === effectiveEnvFallback);
       }
       if (serviceFilter !== 'ALL') {
-        result = result.filter(i => (i.service || 'UserService') === serviceFilter);
+        result = result.filter(i => (i.serviceName || i.service || 'Unattributed') === serviceFilter);
       }
       if (isMounted) {
         setFilteredIncidents(result);
@@ -86,16 +103,14 @@ export default function Incidents() {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, [search, statusFilter, environmentFilter, serviceFilter, initialIncidents]);
+  }, [search, statusFilter, environmentFilter, serviceFilter, initialIncidents, currentProjectId, globalEnv]);
 
   const uniqueServices = useMemo(() => {
     const set = new Set<string>();
     initialIncidents.forEach(inc => {
-      if (inc.service) set.add(inc.service);
+      const svc = inc.serviceName || inc.service || inc.context?.service;
+      if (svc) set.add(svc);
     });
-    if (set.size === 0) {
-      ['UserService', 'API Gateway', 'PaymentService', 'NotificationService'].forEach(s => set.add(s));
-    }
     return Array.from(set);
   }, [initialIncidents]);
 
@@ -121,9 +136,9 @@ export default function Incidents() {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 40 }}>
+      <div className="page-header incidents-head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 40 }}>
         <div>
-          <div className="text-heading">Incidents</div>
+          <h1 className="text-heading">Incidents</h1>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
           <div style={{ fontFamily: 'var(--font-geist-mono)', fontSize: 12, color: 'var(--color-warm-granite)', textTransform: 'uppercase' }}>
@@ -134,7 +149,7 @@ export default function Incidents() {
             style={{ padding: '6px 14px', fontSize: 13 }}
             onClick={() => setIsUploadModalOpen(true)}
           >
-            + UPLOAD TRACE
+            Upload trace
           </button>
         </div>
       </div>
@@ -214,7 +229,7 @@ export default function Incidents() {
             </thead>
             <tbody>
               {filteredIncidents.map((inc: any) => {
-                const serviceName = inc.service || inc.context?.service || 'UserService';
+                const serviceName = inc.serviceName || inc.service || inc.context?.service || 'Unattributed';
                 const occurrences = inc.occurrences || 1;
                 const lastSeen = inc.lastSeenAt || inc.occurredAt;
                 const firstSeen = inc.occurredAt;

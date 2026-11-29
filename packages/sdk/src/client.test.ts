@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { TracePilotClient } from "./client";
 import { Scope } from "./scope";
-import { init, captureException, flush, requestHandler, errorHandler } from "./index";
+import { init, captureException, flush, close, requestHandler, errorHandler } from "./index";
 
 describe("TracePilotClient SDK", () => {
   const originalFetch = global.fetch;
@@ -10,7 +10,8 @@ describe("TracePilotClient SDK", () => {
     vi.restoreAllMocks();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await close(100);
     global.fetch = originalFetch;
   });
 
@@ -33,6 +34,8 @@ describe("TracePilotClient SDK", () => {
       release: "1.0.0",
       environment: "test",
       debug: false,
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -71,6 +74,8 @@ describe("TracePilotClient SDK", () => {
       apiKey: "tp_dev_secret_key_123",
       endpoint: "http://localhost:4000",
       debug: false,
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -122,6 +127,8 @@ describe("TracePilotClient SDK", () => {
       apiKey: "tp_dev_secret_key_123",
       endpoint: "http://localhost:4000",
       debug: false,
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -158,6 +165,8 @@ describe("TracePilotClient SDK", () => {
     client.init({
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -190,6 +199,8 @@ describe("TracePilotClient SDK", () => {
     client.init({
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -222,6 +233,8 @@ describe("TracePilotClient SDK", () => {
     client.init({
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -245,6 +258,8 @@ describe("TracePilotClient SDK", () => {
     client.init({
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -301,6 +316,8 @@ describe("TracePilotClient SDK", () => {
     client.init({
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -347,6 +364,8 @@ describe("TracePilotClient SDK", () => {
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
       maxRetries: 2,
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -366,6 +385,8 @@ describe("TracePilotClient SDK", () => {
       apiKey: "tp_dev_key",
       endpoint: "http://localhost:4000",
       serviceName: "checkout-api",
+      autoRegister: false,
+      enableHeartbeat: false,
       autoBreadcrumbs: { console: false }
     });
 
@@ -379,5 +400,211 @@ describe("TracePilotClient SDK", () => {
 
     const sentBody = JSON.parse((global.fetch as any).mock.calls[0][1].body);
     expect(sentBody.tags.service).toBe("checkout-api");
+  });
+
+  it("should auto-register on init with metadata and preserve stable instanceId", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "registered",
+        projectId: "proj_1",
+        serviceId: "svc_1",
+        instanceRecordId: "inst_rec_1",
+        instanceId: "billing-pod-1",
+        environment: "staging",
+        connectionState: "connected",
+        heartbeatIntervalMs: 30000,
+        connectedThresholdMs: 90000,
+        offlineThresholdMs: 300000,
+        serverTime: new Date().toISOString()
+      })
+    });
+
+    const client = new TracePilotClient();
+    client.init({
+      apiKey: "tp_live_abc123",
+      endpoint: "http://localhost:4000",
+      serviceName: "billing-service",
+      namespace: "payments",
+      environment: "staging",
+      release: "2.1.0",
+      commitSha: "abc1234",
+      instanceId: "billing-pod-1",
+      autoRegister: true,
+      enableHeartbeat: false,
+      autoBreadcrumbs: { console: false }
+    });
+
+    const regResult = await client.register();
+    expect(regResult?.status).toBe("registered");
+    expect(regResult?.serviceId).toBe("svc_1");
+    expect(global.fetch).toHaveBeenCalled();
+
+    const [url, initReq] = (global.fetch as any).mock.calls[0];
+    expect(url).toBe("http://localhost:4000/api/v1/sdk/register");
+    const body = JSON.parse(initReq.body);
+    expect(body.serviceName).toBe("billing-service");
+    expect(body.namespace).toBe("payments");
+    expect(body.instanceId).toBe("billing-pod-1");
+    expect(body.commitSha).toBe("abc1234");
+    expect(body.sdkVersion).toBe("0.1.0");
+    expect(client.getInstanceId()).toBe("billing-pod-1");
+    await client.close(100);
+  });
+
+  it("should send heartbeats and re-register automatically when API returns 404 InstanceNotRegistered", async () => {
+    const fetchCalls: string[] = [];
+    global.fetch = vi.fn().mockImplementation(async (url: string) => {
+      fetchCalls.push(url);
+      if (url.endsWith("/api/v1/sdk/heartbeat") && fetchCalls.filter((u) => u.endsWith("/heartbeat")).length === 1) {
+        return {
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ error: "InstanceNotRegistered" })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: url.endsWith("/register") ? "registered" : "ok",
+          projectId: "proj_1",
+          serviceId: "svc_1",
+          instanceRecordId: "inst_rec_1",
+          instanceId: "worker-1",
+          environment: "production",
+          connectionState: "connected",
+          lastHeartbeatAt: new Date().toISOString(),
+          serverTime: new Date().toISOString()
+        })
+      };
+    });
+
+    const client = new TracePilotClient();
+    client.init({
+      apiKey: "tp_live_abc123",
+      endpoint: "http://localhost:4000",
+      serviceName: "worker-service",
+      instanceId: "worker-1",
+      autoRegister: false,
+      enableHeartbeat: false,
+      autoBreadcrumbs: { console: false }
+    });
+
+    const hb = await client.sendHeartbeat();
+    expect(hb).not.toBeNull();
+    expect(fetchCalls).toContain("http://localhost:4000/api/v1/sdk/heartbeat");
+    expect(fetchCalls).toContain("http://localhost:4000/api/v1/sdk/register");
+    await client.close(100);
+  });
+
+  it("should fail fast on 401/403 without retries and honor bounded maxQueueSize", async () => {
+    let callCount = 0;
+    global.fetch = vi.fn().mockImplementation(async () => {
+      callCount++;
+      return {
+        ok: false,
+        status: 401,
+        text: async () => "Unauthorized API key"
+      };
+    });
+
+    const client = new TracePilotClient();
+    client.init({
+      apiKey: "tp_invalid",
+      endpoint: "http://localhost:4000",
+      maxRetries: 3,
+      maxQueueSize: 2,
+      autoRegister: false,
+      enableHeartbeat: false,
+      autoBreadcrumbs: { console: false }
+    });
+
+    const res = await client.captureException(new Error("Invalid key failure"));
+    expect(res).toBeNull();
+    expect(callCount).toBe(1);
+
+    // Queue bounding check with delayed fetch
+    const resolvers: (() => void)[] = [];
+    global.fetch = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ incidentId: "inc_q", status: "accepted" })
+            })
+          );
+        })
+    );
+
+    const p1 = client.captureException(new Error("e1"));
+    const p2 = client.captureException(new Error("e2"));
+    const p3 = client.captureException(new Error("e3")); // exceeds maxQueueSize=2
+    const statsBefore = client.getStats();
+    expect(statsBefore.dropped).toBe(1);
+    resolvers.forEach((fn) => fn());
+    await Promise.all([p1, p2, p3]);
+    await client.close(100);
+  });
+
+  it("should redact sensitive fields and deliver trace spans + deduplicate express errors", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ incidentId: "inc_redact", status: "accepted", accepted: 1 })
+    });
+
+    const client = new TracePilotClient();
+    client.init({
+      apiKey: "tp_secret_test",
+      endpoint: "http://localhost:4000",
+      serviceName: "auth-api",
+      autoRegister: false,
+      enableHeartbeat: false,
+      autoBreadcrumbs: { console: false }
+    });
+
+    await client.captureException(new Error("Auth failure"), {
+      context: {
+        payload: {
+          password: "my-secret-password",
+          apiKey: "secret-api-key",
+          safeField: "ok"
+        }
+      }
+    });
+
+    const sent = JSON.parse((global.fetch as any).mock.calls[0][1].body);
+    expect(sent.context.payload.password).toBe("[REDACTED]");
+    expect(sent.context.payload.apiKey).toBe("[REDACTED]");
+    expect(sent.context.payload.safeField).toBe("ok");
+
+    await client.captureSpans([
+      {
+        traceId: "tr_sdk_1",
+        spanId: "sp_1",
+        operation: "POST /login",
+        durationMs: 42,
+        status: "ok",
+        attributes: { token: "jwt-123" }
+      }
+    ]);
+
+    const traceReq = (global.fetch as any).mock.calls[1];
+    expect(traceReq[0]).toBe("http://localhost:4000/api/v1/traces/spans");
+    const traceBody = JSON.parse(traceReq[1].body);
+    expect(traceBody.spans[0].attributes.token).toBe("[REDACTED]");
+
+    // Express middleware duplicate error capture guard
+    const errHandler = client.errorHandler();
+    const sharedErr: any = new Error("Boom twice");
+    errHandler(sharedErr, { method: "GET", path: "/x", headers: {} } as any, {} as any, vi.fn());
+    errHandler(sharedErr, { method: "GET", path: "/x", headers: {} } as any, {} as any, vi.fn());
+    await new Promise((r) => setTimeout(r, 10));
+    expect((global.fetch as any).mock.calls.length).toBe(3); // 1 exception + 1 trace + 1 express error
+    await client.close(100);
   });
 });

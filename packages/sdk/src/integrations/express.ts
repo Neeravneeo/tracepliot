@@ -76,6 +76,17 @@ export function createExpressRequestHandler(client: TracePilotClient) {
 export function createExpressErrorHandler(client: TracePilotClient) {
   return function tracepilotErrorHandler(err: any, req: any, _res: any, next: any): void {
     try {
+      if (err && typeof err === "object" && (err as any).__tracepilot_captured) {
+        if (typeof next === "function") next(err);
+        return;
+      }
+      if (err && typeof err === "object") {
+        try {
+          Object.defineProperty(err, "__tracepilot_captured", { value: true, enumerable: false, configurable: true });
+        } catch {
+          // Ignore non-extensible error objects
+        }
+      }
       const scope: Scope | undefined = req?._tracepilot_scope;
       client.captureExceptionWithScope(err, scope);
     } catch (middlewareErr) {
