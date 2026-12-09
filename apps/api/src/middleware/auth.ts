@@ -6,6 +6,7 @@ import {
   ApiKeyScope,
   ApiKeyType,
   getRepository,
+  isDatabaseUnavailableError,
   ProjectRecord,
   UserRecord
 } from "../db";
@@ -144,6 +145,10 @@ export function createRequireApiKey(
         return next();
       } catch (err: unknown) {
         console.error("[Auth] Error validating API key:", err);
+        if (isDatabaseUnavailableError(err)) {
+          res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+          return;
+        }
         res.status(500).json({ error: "InternalServerError", message: "Credential verification error." });
         return;
       }
@@ -209,6 +214,10 @@ export async function requireUserAuth(
       }
     } catch (err: unknown) {
       console.error("[Auth] Error validating user token:", err);
+      if (isDatabaseUnavailableError(err)) {
+        res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+        return;
+      }
     }
   }
 

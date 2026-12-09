@@ -344,6 +344,10 @@ export interface IngestionJobRecord {
   projectId: string;
   repo: string;
   commitSha: string;
+  commitTime?: Date | null;
+  commitAuthor?: string | null;
+  changedFiles?: string[] | null;
+  environment?: string | null;
   status: "pending" | "running" | "completed" | "failed";
   filesProcessed: number;
   chunksCreated: number;
@@ -372,10 +376,47 @@ export interface AnalysisJobRecord {
   patchValidationStatus?: "Passed" | "Failed" | "Not run" | null;
   isRootCauseConfirmed?: boolean | null;
   manifestId?: string | null;
+  manifestJson?: Record<string, unknown> | null;
   error?: string | null;
   feedback?: { helpful: boolean; score?: number; comment?: string; submittedAt: Date } | null;
   createdAt: Date;
   completedAt?: Date | null;
+}
+
+export class DatabaseUnavailableError extends Error {
+  public readonly statusCode = 503;
+  constructor(message = "PostgreSQL database dependency is unavailable.") {
+    super(message);
+    this.name = "DatabaseUnavailableError";
+  }
+}
+
+export function isRecordNotFoundError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as any).code === "P2025");
+}
+
+export function isDatabaseUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof DatabaseUnavailableError) return true;
+  const anyErr = err as any;
+  const name = String(anyErr.name || "");
+  const code = String(anyErr.code || "");
+  const message = String(anyErr.message || "").toLowerCase();
+
+  if (name === "PrismaClientInitializationError" || name === "PrismaClientRustPanicError") {
+    return true;
+  }
+  if (/^P10\d{2}$/.test(code)) {
+    return true;
+  }
+  return (
+    message.includes("can't reach database server") ||
+    message.includes("connection refused") ||
+    message.includes("econnrefused") ||
+    message.includes("etimedout") ||
+    message.includes("database unavailable") ||
+    message.includes("environment variable not found: database_url")
+  );
 }
 
 export interface ITracePilotRepository {
@@ -540,40 +581,23 @@ export interface ITracePilotRepository {
 
 export class PrismaTracePilotRepository implements ITracePilotRepository {
   private prisma: PrismaClient;
-  private inMemory: InMemoryTracePilotRepository;
 
   constructor(prisma?: PrismaClient) {
     this.prisma = prisma || getPrismaClient();
-    this.inMemory = new InMemoryTracePilotRepository();
   }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
-    try {
-      return await this.prisma.user.findUnique({ where: { email } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findUserByEmail(email);
-    }
+    return await this.prisma.user.findUnique({ where: { email } });
   }
 
   async findUserById(id: string): Promise<UserRecord | null> {
-    try {
-      return await this.prisma.user.findUnique({ where: { id } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findUserById(id);
-    }
+    return await this.prisma.user.findUnique({ where: { id } });
   }
 
   async createUser(email: string, passwordHash: string): Promise<UserRecord> {
-    try {
-      return await this.prisma.user.create({
-        data: { email, passwordHash }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createUser(email, passwordHash);
-    }
+    return await this.prisma.user.create({
+      data: { email, passwordHash }
+    });
   }
 
   private mapPrismaApiKey(k: any): ApiKeyRecord {
@@ -595,52 +619,131 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     };
   }
 
+  private mapPrismaProject(p: any): ProjectRecord {
+    return {
+      id: p.id,
+      name: p.name,
+      ownerId: p.ownerId ?? null,
+      environments: Array.isArray(p.environmentsJson) ? p.environmentsJson : undefined,
+      retentionDays: p.retentionDays ?? 30,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    };
+  }
+
+  private mapPrismaSpan(s: any): SpanRecord {
+    return {
+      id: s.id,
+      traceId: s.traceId,
+      spanId: s.spanId,
+      parentSpanId: s.parentSpanId ?? null,
+      projectId: s.projectId,
+      serviceName: s.serviceName,
+      name: s.name,
+      startTime: new Date(s.startTime),
+      endTime: new Date(s.endTime),
+      durationMs: s.durationMs,
+      statusCode: (s.statusCode === "ok" || s.statusCode === "error" ? s.statusCode : "unset") as "ok" | "error" | "unset",
+      statusMessage: s.statusMessage ?? null,
+      attributes: (s.attributes && typeof s.attributes === "object" ? s.attributes : {}) as Record<string, unknown>,
+      events: Array.isArray(s.events)
+        ? s.events.map((e: any) => ({
+            name: String(e.name || "event"),
+            timestamp: new Date(e.timestamp || Date.now()),
+            attributes: e.attributes && typeof e.attributes === "object" ? e.attributes : undefined
+          }))
+        : undefined,
+      createdAt: new Date(s.createdAt)
+    };
+  }
+
+  private mapPrismaIngestionJob(j: any): IngestionJobRecord {
+    return {
+      id: j.id,
+      projectId: j.projectId,
+      repo: j.repo,
+      commitSha: j.commitSha,
+      commitTime: j.commitTime ? new Date(j.commitTime) : null,
+      commitAuthor: j.commitAuthor ?? null,
+      changedFiles: Array.isArray(j.changedFilesJson) ? j.changedFilesJson : null,
+      environment: j.environment ?? null,
+      status: (j.status || "pending") as IngestionJobRecord["status"],
+      filesProcessed: j.filesProcessed ?? 0,
+      chunksCreated: j.chunksCreated ?? 0,
+      error: j.error ?? null,
+      startedAt: j.startedAt ? new Date(j.startedAt) : null,
+      completedAt: j.completedAt ? new Date(j.completedAt) : null,
+      createdAt: new Date(j.createdAt)
+    };
+  }
+
+  private mapPrismaAnalysisJob(j: any): AnalysisJobRecord {
+    const rawFeedback = j.feedbackJson && typeof j.feedbackJson === "object" ? j.feedbackJson : null;
+    return {
+      id: j.id,
+      incidentId: j.incidentId,
+      projectId: j.projectId,
+      status: (j.status || "pending") as AnalysisJobRecord["status"],
+      summary: j.summary ?? null,
+      rootCause: j.rootCause ?? null,
+      supportLevel: j.supportLevel ?? null,
+      alternativeHypotheses: Array.isArray(j.alternativeHypothesesJson) ? j.alternativeHypothesesJson : [],
+      suggestedFix: j.suggestedFix ?? null,
+      validationSteps: Array.isArray(j.validationStepsJson) ? j.validationStepsJson : [],
+      patchDiff: j.patchDiff ?? null,
+      uncertainty: j.uncertainty ?? null,
+      evidenceRefs: Array.isArray(j.evidenceRefsJson) ? j.evidenceRefsJson : [],
+      modelVersion: j.modelVersion ?? null,
+      rankingVersion: j.rankingVersion ?? null,
+      patchValidationStatus: (j.patchValidationStatus ?? "Not run") as AnalysisJobRecord["patchValidationStatus"],
+      isRootCauseConfirmed: j.isRootCauseConfirmed ?? false,
+      manifestId: j.manifestId ?? null,
+      manifestJson: j.manifestJson && typeof j.manifestJson === "object" ? j.manifestJson : null,
+      error: j.error ?? null,
+      feedback: rawFeedback
+        ? {
+            helpful: Boolean(rawFeedback.helpful),
+            score: rawFeedback.score,
+            comment: rawFeedback.comment,
+            submittedAt: new Date(rawFeedback.submittedAt || Date.now())
+          }
+        : null,
+      createdAt: new Date(j.createdAt),
+      completedAt: j.completedAt ? new Date(j.completedAt) : null
+    };
+  }
+
   async findProjectByApiKeyHash(hash: string): Promise<ProjectRecord | null> {
-    try {
-      const apiKey = await this.prisma.apiKey.findUnique({
-        where: { keyHash: hash },
-        include: { project: true }
-      });
-      if (apiKey && !apiKey.revokedAt) {
-        return apiKey.project;
-      }
-      return null;
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findProjectByApiKeyHash(hash);
+    const apiKey = await this.prisma.apiKey.findUnique({
+      where: { keyHash: hash },
+      include: { project: true }
+    });
+    if (apiKey && !apiKey.revokedAt) {
+      return this.mapPrismaProject(apiKey.project);
     }
+    return null;
   }
 
   async findApiKeyWithProject(rawApiKey: string): Promise<{ apiKey: ApiKeyRecord; project: ProjectRecord } | null> {
-    try {
-      const candidateHmac = hmacApiKey(rawApiKey);
-      const candidateSha = hashApiKey(rawApiKey);
-      const rows = await this.prisma.apiKey.findMany({
-        where: { keyHash: { in: [candidateHmac, candidateSha] } },
-        include: { project: true }
-      });
-      for (const row of rows) {
-        if (verifyApiKeyHash(rawApiKey, row.keyHash)) {
-          return { apiKey: this.mapPrismaApiKey(row), project: row.project };
-        }
+    const candidateHmac = hmacApiKey(rawApiKey);
+    const candidateSha = hashApiKey(rawApiKey);
+    const rows = await this.prisma.apiKey.findMany({
+      where: { keyHash: { in: [candidateHmac, candidateSha] } },
+      include: { project: true }
+    });
+    for (const row of rows) {
+      if (verifyApiKeyHash(rawApiKey, row.keyHash)) {
+        return { apiKey: this.mapPrismaApiKey(row), project: this.mapPrismaProject(row.project) };
       }
-      return null;
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findApiKeyWithProject(rawApiKey);
     }
+    return null;
   }
 
   async touchApiKeyLastUsed(keyId: string, now: Date = new Date()): Promise<void> {
-    try {
-      await (this.prisma as any).apiKey.update({
-        where: { id: keyId },
-        data: { lastUsedAt: now }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      await this.inMemory.touchApiKeyLastUsed(keyId, now);
-    }
+    await this.prisma.apiKey.updateMany({
+      where: { id: keyId },
+      data: { lastUsedAt: now }
+    });
   }
 
   async findProjectByIdAndOwner(projectId: string, ownerId: string): Promise<ProjectRecord | null> {
@@ -653,127 +756,99 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     userId: string,
     email?: string
   ): Promise<{ project: ProjectRecord; role: "owner" | "admin" | "member" } | null> {
-    try {
-      const project = await this.prisma.project.findUnique({ where: { id: projectId } });
-      if (!project) return null;
-      if (project.ownerId === userId) return { project, role: "owner" };
-      const member = await (this.prisma as any).projectMember.findFirst({
-        where: {
-          projectId,
-          OR: [...(userId ? [{ userId }] : []), ...(email ? [{ email }] : [])]
-        }
-      });
-      if (!member) return null;
-      const role = (member.role === "owner" || member.role === "admin" ? member.role : "member") as "owner" | "admin" | "member";
-      return { project, role };
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findProjectAccess(projectId, userId, email);
-    }
+    const project = await this.prisma.project.findUnique({ where: { id: projectId } });
+    if (!project) return null;
+    const mapped = this.mapPrismaProject(project);
+    if (project.ownerId === userId) return { project: mapped, role: "owner" };
+    const member = await this.prisma.projectMember.findFirst({
+      where: {
+        projectId,
+        OR: [...(userId ? [{ userId }] : []), ...(email ? [{ email }] : [])]
+      }
+    });
+    if (!member) return null;
+    const role = (member.role === "owner" || member.role === "admin" ? member.role : "member") as "owner" | "admin" | "member";
+    return { project: mapped, role };
   }
 
   async listProjectsByOwner(ownerId: string, email?: string): Promise<ProjectRecord[]> {
-    try {
-      const memberRows = await (this.prisma as any).projectMember.findMany({
-        where: { OR: [{ userId: ownerId }, ...(email ? [{ email }] : [])] },
-        select: { projectId: true }
-      });
-      const memberProjectIds = memberRows.map((m: any) => m.projectId);
-      return await this.prisma.project.findMany({
-        where: {
-          OR: [
-            { ownerId },
-            ...(memberProjectIds.length > 0 ? [{ id: { in: memberProjectIds } }] : [])
-          ]
-        },
-        orderBy: { createdAt: "desc" }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listProjectsByOwner(ownerId, email);
-    }
+    const memberRows = await this.prisma.projectMember.findMany({
+      where: { OR: [{ userId: ownerId }, ...(email ? [{ email }] : [])] },
+      select: { projectId: true }
+    });
+    const memberProjectIds = memberRows.map((m: any) => m.projectId);
+    const rows = await this.prisma.project.findMany({
+      where: {
+        OR: [
+          { ownerId },
+          ...(memberProjectIds.length > 0 ? [{ id: { in: memberProjectIds } }] : [])
+        ]
+      },
+      orderBy: { createdAt: "desc" }
+    });
+    return rows.map((p) => this.mapPrismaProject(p));
   }
 
   async createProject(name: string, ownerId: string, id?: string, creatorEmail?: string): Promise<ProjectRecord> {
-    try {
-      const proj = await this.prisma.project.create({
-        data: {
-          id,
-          name,
-          ownerId
-        }
-      });
-      if (creatorEmail) {
-        await (this.prisma as any).projectMember.upsert({
-          where: { projectId_email: { projectId: proj.id, email: creatorEmail } },
-          update: { userId: ownerId, role: "owner" },
-          create: { projectId: proj.id, userId: ownerId, email: creatorEmail, role: "owner" }
-        }).catch(() => {});
+    const proj = await this.prisma.project.create({
+      data: {
+        ...(id ? { id } : {}),
+        name,
+        ownerId
       }
-      return proj;
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createProject(name, ownerId, id, creatorEmail);
+    });
+    if (creatorEmail) {
+      await this.prisma.projectMember.upsert({
+        where: { projectId_email: { projectId: proj.id, email: creatorEmail } },
+        update: { userId: ownerId, role: "owner" },
+        create: { projectId: proj.id, userId: ownerId, email: creatorEmail, role: "owner" }
+      });
     }
+    return this.mapPrismaProject(proj);
   }
 
   async createApiKey(projectId: string, keyHash: string, name: string, options?: CreateApiKeyOptions): Promise<ApiKeyRecord> {
-    try {
-      const keyType = options?.keyType || "sdk";
-      const scopes = options?.scopes || (keyType === "source" ? DEFAULT_SOURCE_SCOPES : DEFAULT_SDK_SCOPES);
-      const created = await (this.prisma as any).apiKey.create({
-        data: {
-          projectId,
-          keyHash,
-          publicId: options?.publicId || null,
-          maskedKey: options?.maskedKey || null,
-          keyType,
-          scopesJson: scopes,
-          allowedEnvironment: options?.allowedEnvironment || null,
-          expiresAt: options?.expiresAt || null,
-          rotatedFromId: options?.rotatedFromId || null,
-          name
-        }
-      });
-      await (this.prisma as any).credentialAudit.create({
-        data: {
-          projectId,
-          apiKeyId: created.id,
-          actorUserId: options?.actorUserId || null,
-          action: options?.rotatedFromId ? "rotated" : "created",
-          metadata: { keyType, scopes, allowedEnvironment: options?.allowedEnvironment || null }
-        }
-      }).catch(() => {});
-      return this.mapPrismaApiKey(created);
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createApiKey(projectId, keyHash, name, options);
-    }
+    const keyType = options?.keyType || "sdk";
+    const scopes = options?.scopes || (keyType === "source" ? DEFAULT_SOURCE_SCOPES : DEFAULT_SDK_SCOPES);
+    const created = await this.prisma.apiKey.create({
+      data: {
+        projectId,
+        keyHash,
+        publicId: options?.publicId || null,
+        maskedKey: options?.maskedKey || null,
+        keyType,
+        scopesJson: scopes,
+        allowedEnvironment: options?.allowedEnvironment || null,
+        expiresAt: options?.expiresAt || null,
+        rotatedFromId: options?.rotatedFromId || null,
+        name
+      }
+    });
+    await this.prisma.credentialAudit.create({
+      data: {
+        projectId,
+        apiKeyId: created.id,
+        actorUserId: options?.actorUserId || null,
+        action: options?.rotatedFromId ? "rotated" : "created",
+        metadata: { keyType, scopes, allowedEnvironment: options?.allowedEnvironment || null }
+      }
+    });
+    return this.mapPrismaApiKey(created);
   }
 
   async listApiKeys(projectId: string): Promise<ApiKeyRecord[]> {
-    try {
-      const rows = await (this.prisma as any).apiKey.findMany({
-        where: { projectId },
-        orderBy: { createdAt: "desc" }
-      });
-      return rows.map((r: any) => this.mapPrismaApiKey(r));
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listApiKeys(projectId);
-    }
+    const rows = await this.prisma.apiKey.findMany({
+      where: { projectId },
+      orderBy: { createdAt: "desc" }
+    });
+    return rows.map((r: any) => this.mapPrismaApiKey(r));
   }
 
   async findApiKeyById(projectId: string, keyId: string): Promise<ApiKeyRecord | null> {
-    try {
-      const row = await (this.prisma as any).apiKey.findFirst({
-        where: { id: keyId, projectId }
-      });
-      return row ? this.mapPrismaApiKey(row) : null;
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findApiKeyById(projectId, keyId);
-    }
+    const row = await this.prisma.apiKey.findFirst({
+      where: { id: keyId, projectId }
+    });
+    return row ? this.mapPrismaApiKey(row) : null;
   }
 
   async rotateApiKey(
@@ -782,124 +857,118 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     replacement: { keyHash: string; publicId: string; maskedKey: string; name?: string; expiresAt?: Date | null },
     actorUserId?: string
   ): Promise<ApiKeyRecord | null> {
-    try {
-      const existing = await this.findApiKeyById(projectId, keyId);
-      if (!existing || existing.revokedAt) return null;
-      await this.revokeApiKey(projectId, keyId, actorUserId);
-      return await this.createApiKey(projectId, replacement.keyHash, replacement.name || `${existing.name} (rotated)`, {
-        publicId: replacement.publicId,
-        maskedKey: replacement.maskedKey,
-        keyType: existing.keyType || "sdk",
-        scopes: existing.scopes,
-        allowedEnvironment: existing.allowedEnvironment,
-        expiresAt: replacement.expiresAt !== undefined ? replacement.expiresAt : existing.expiresAt,
-        rotatedFromId: existing.id,
-        actorUserId
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.rotateApiKey(projectId, keyId, replacement, actorUserId);
-    }
+    const existing = await this.findApiKeyById(projectId, keyId);
+    if (!existing || existing.revokedAt) return null;
+    await this.revokeApiKey(projectId, keyId, actorUserId);
+    return await this.createApiKey(projectId, replacement.keyHash, replacement.name || `${existing.name} (rotated)`, {
+      publicId: replacement.publicId,
+      maskedKey: replacement.maskedKey,
+      keyType: existing.keyType || "sdk",
+      scopes: existing.scopes,
+      allowedEnvironment: existing.allowedEnvironment,
+      expiresAt: replacement.expiresAt !== undefined ? replacement.expiresAt : existing.expiresAt,
+      rotatedFromId: existing.id,
+      actorUserId
+    });
   }
 
   async revokeApiKey(projectId: string, keyId: string, actorUserId?: string): Promise<boolean> {
-    try {
-      const res = await this.prisma.apiKey.updateMany({
-        where: { id: keyId, projectId, revokedAt: null },
-        data: { revokedAt: new Date() }
+    const res = await this.prisma.apiKey.updateMany({
+      where: { id: keyId, projectId, revokedAt: null },
+      data: { revokedAt: new Date() }
+    });
+    if (res.count > 0) {
+      await this.prisma.credentialAudit.create({
+        data: { projectId, apiKeyId: keyId, actorUserId: actorUserId || null, action: "revoked" }
       });
-      if (res.count > 0) {
-        await (this.prisma as any).credentialAudit.create({
-          data: { projectId, apiKeyId: keyId, actorUserId: actorUserId || null, action: "revoked" }
-        }).catch(() => {});
-      }
-      return res.count > 0;
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.revokeApiKey(projectId, keyId, actorUserId);
     }
+    return res.count > 0;
   }
 
   async listCredentialAudits(projectId: string): Promise<CredentialAuditRecord[]> {
-    try {
-      return await (this.prisma as any).credentialAudit.findMany({
-        where: { projectId },
-        orderBy: { createdAt: "desc" },
-        take: 50
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listCredentialAudits(projectId);
-    }
+    const rows = await this.prisma.credentialAudit.findMany({
+      where: { projectId },
+      orderBy: { createdAt: "desc" },
+      take: 50
+    });
+    return rows.map((a: any) => ({
+      id: a.id,
+      projectId: a.projectId,
+      apiKeyId: a.apiKeyId ?? null,
+      actorUserId: a.actorUserId ?? null,
+      action: a.action as CredentialAuditRecord["action"],
+      metadata: (a.metadata && typeof a.metadata === "object" ? a.metadata : null) as Record<string, unknown> | null,
+      createdAt: new Date(a.createdAt)
+    }));
   }
 
   async registerServiceInstance(input: RegisterServiceInstanceInput): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord }> {
-    try {
-      const now = input.now || new Date();
-      const namespace = input.namespace || "default";
-      const service = await (this.prisma as any).service.upsert({
-        where: {
-          projectId_namespace_name_environment: {
-            projectId: input.projectId,
-            namespace,
-            name: input.serviceName,
-            environment: input.environment
-          }
-        },
-        update: {
-          latestRelease: input.release || undefined,
-          latestCommitSha: input.commitSha || undefined,
-          sdkVersion: input.sdkVersion || undefined,
-          lastSeenAt: now
-        },
-        create: {
+    const now = input.now || new Date();
+    const namespace = input.namespace || "default";
+    const service = await this.prisma.service.upsert({
+      where: {
+        projectId_namespace_name_environment: {
           projectId: input.projectId,
           namespace,
           name: input.serviceName,
-          environment: input.environment,
-          latestRelease: input.release || null,
-          latestCommitSha: input.commitSha || null,
-          sdkVersion: input.sdkVersion || "0.1.0",
-          firstSeenAt: now,
-          lastSeenAt: now
+          environment: input.environment
         }
-      });
-      const instance = await (this.prisma as any).serviceInstance.upsert({
-        where: {
-          serviceId_instanceId: {
-            serviceId: service.id,
-            instanceId: input.instanceId
-          }
-        },
-        update: {
-          sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
-          sdkVersion: input.sdkVersion || "0.1.0",
-          runtimeJson: input.runtime || undefined,
-          release: input.release || undefined,
-          commitSha: input.commitSha || undefined,
-          lastHeartbeatAt: now
-        },
-        create: {
+      },
+      update: {
+        latestRelease: input.release || undefined,
+        latestCommitSha: input.commitSha || undefined,
+        sdkVersion: input.sdkVersion || undefined,
+        lastSeenAt: now
+      },
+      create: {
+        projectId: input.projectId,
+        namespace,
+        name: input.serviceName,
+        environment: input.environment,
+        latestRelease: input.release || null,
+        latestCommitSha: input.commitSha || null,
+        sdkVersion: input.sdkVersion || "0.1.0",
+        firstSeenAt: now,
+        lastSeenAt: now
+      }
+    });
+    const instance = await this.prisma.serviceInstance.upsert({
+      where: {
+        serviceId_instanceId: {
           serviceId: service.id,
-          projectId: input.projectId,
-          instanceId: input.instanceId,
-          sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
-          sdkVersion: input.sdkVersion || "0.1.0",
-          runtimeJson: input.runtime || null,
-          release: input.release || null,
-          commitSha: input.commitSha || null,
-          registeredAt: now,
-          lastHeartbeatAt: now
+          instanceId: input.instanceId
         }
-      });
-      return {
-        service,
-        instance: { ...instance, runtime: instance.runtimeJson }
-      };
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.registerServiceInstance(input);
-    }
+      },
+      update: {
+        sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
+        sdkVersion: input.sdkVersion || "0.1.0",
+        runtimeJson: (input.runtime as any) || undefined,
+        release: input.release || undefined,
+        commitSha: input.commitSha || undefined,
+        lastHeartbeatAt: now
+      },
+      create: {
+        serviceId: service.id,
+        projectId: input.projectId,
+        instanceId: input.instanceId,
+        sdkName: input.sdkName || "@neeravgoyal/tracepilot-sdk",
+        sdkVersion: input.sdkVersion || "0.1.0",
+        runtimeJson: (input.runtime as any) || null,
+        release: input.release || null,
+        commitSha: input.commitSha || null,
+        registeredAt: now,
+        lastHeartbeatAt: now
+      }
+    });
+    return {
+      service,
+      instance: {
+        ...instance,
+        runtime: (instance.runtimeJson && typeof instance.runtimeJson === "object"
+          ? instance.runtimeJson
+          : null) as Record<string, unknown> | null
+      }
+    };
   }
 
   async recordInstanceHeartbeat(input: {
@@ -913,50 +982,50 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     commitSha?: string;
     now?: Date;
   }): Promise<{ service: ServiceRecord; instance: ServiceInstanceRecord } | null> {
-    try {
-      const now = input.now || new Date();
-      const namespace = input.namespace || "default";
-      const service = await (this.prisma as any).service.findUnique({
-        where: {
-          projectId_namespace_name_environment: {
-            projectId: input.projectId,
-            namespace,
-            name: input.serviceName,
-            environment: input.environment
-          }
+    const now = input.now || new Date();
+    const namespace = input.namespace || "default";
+    const service = await this.prisma.service.findUnique({
+      where: {
+        projectId_namespace_name_environment: {
+          projectId: input.projectId,
+          namespace,
+          name: input.serviceName,
+          environment: input.environment
         }
-      });
-      if (!service) return null;
-      const existing = await (this.prisma as any).serviceInstance.findUnique({
-        where: {
-          serviceId_instanceId: {
-            serviceId: service.id,
-            instanceId: input.instanceId
-          }
+      }
+    });
+    if (!service) return null;
+    const existing = await this.prisma.serviceInstance.findUnique({
+      where: {
+        serviceId_instanceId: {
+          serviceId: service.id,
+          instanceId: input.instanceId
         }
-      });
-      if (!existing || existing.projectId !== input.projectId) return null;
-      const updatedService = await (this.prisma as any).service.update({
-        where: { id: service.id },
-        data: { lastSeenAt: now }
-      });
-      const updatedInstance = await (this.prisma as any).serviceInstance.update({
-        where: { id: existing.id },
-        data: {
-          lastHeartbeatAt: now,
-          sdkVersion: input.sdkVersion || existing.sdkVersion,
-          release: input.release || existing.release,
-          commitSha: input.commitSha || existing.commitSha
-        }
-      });
-      return {
-        service: updatedService,
-        instance: { ...updatedInstance, runtime: updatedInstance.runtimeJson }
-      };
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.recordInstanceHeartbeat(input);
-    }
+      }
+    });
+    if (!existing || existing.projectId !== input.projectId) return null;
+    const updatedService = await this.prisma.service.update({
+      where: { id: service.id },
+      data: { lastSeenAt: now }
+    });
+    const updatedInstance = await this.prisma.serviceInstance.update({
+      where: { id: existing.id },
+      data: {
+        lastHeartbeatAt: now,
+        sdkVersion: input.sdkVersion || existing.sdkVersion,
+        release: input.release || existing.release,
+        commitSha: input.commitSha || existing.commitSha
+      }
+    });
+    return {
+      service: updatedService,
+      instance: {
+        ...updatedInstance,
+        runtime: (updatedInstance.runtimeJson && typeof updatedInstance.runtimeJson === "object"
+          ? updatedInstance.runtimeJson
+          : null) as Record<string, unknown> | null
+      }
+    };
   }
 
   async recordInstanceTelemetry(
@@ -966,62 +1035,50 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     instanceId?: string,
     now: Date = new Date()
   ): Promise<void> {
-    try {
-      const service = await (this.prisma as any).service.findFirst({
-        where: { projectId, name: serviceName, environment }
+    const service = await this.prisma.service.findFirst({
+      where: { projectId, name: serviceName, environment }
+    });
+    if (service) {
+      await this.prisma.service.update({
+        where: { id: service.id },
+        data: { lastSeenAt: now }
       });
-      if (service) {
-        await (this.prisma as any).service.update({
-          where: { id: service.id },
-          data: { lastSeenAt: now }
+      if (instanceId) {
+        await this.prisma.serviceInstance.updateMany({
+          where: { serviceId: service.id, projectId, instanceId },
+          data: { lastTelemetryAt: now }
         });
-        if (instanceId) {
-          await (this.prisma as any).serviceInstance.updateMany({
-            where: { serviceId: service.id, projectId, instanceId },
-            data: { lastTelemetryAt: now }
-          });
-        }
       }
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      await this.inMemory.recordInstanceTelemetry(projectId, serviceName, environment, instanceId, now);
     }
   }
 
   async listServicesByProject(projectId: string, environment?: string): Promise<ServiceRecord[]> {
-    try {
-      return await (this.prisma as any).service.findMany({
-        where: {
-          projectId,
-          ...(environment ? { environment } : {})
-        },
-        orderBy: { lastSeenAt: "desc" }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listServicesByProject(projectId, environment);
-    }
+    return await this.prisma.service.findMany({
+      where: {
+        projectId,
+        ...(environment ? { environment } : {})
+      },
+      orderBy: { lastSeenAt: "desc" }
+    });
   }
 
   async listInstancesByProject(projectId: string, environment?: string): Promise<ServiceInstanceRecord[]> {
-    try {
-      const rows = await (this.prisma as any).serviceInstance.findMany({
-        where: {
-          projectId,
-          ...(environment ? { service: { environment } } : {})
-        },
-        orderBy: { registeredAt: "desc" }
-      });
-      return rows.map((r: any) => ({ ...r, runtime: r.runtimeJson }));
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listInstancesByProject(projectId, environment);
-    }
+    const rows = await this.prisma.serviceInstance.findMany({
+      where: {
+        projectId,
+        ...(environment ? { service: { environment } } : {})
+      },
+      orderBy: { registeredAt: "desc" }
+    });
+    return rows.map((r: any) => ({
+      ...r,
+      runtime: (r.runtimeJson && typeof r.runtimeJson === "object" ? r.runtimeJson : null) as Record<string, unknown> | null
+    }));
   }
 
   async updateProject(id: string, updates: Partial<ProjectRecord>): Promise<ProjectRecord | null> {
     try {
-      return await (this.prisma as any).project.update({
+      const updated = await this.prisma.project.update({
         where: { id },
         data: {
           ...(updates.name !== undefined ? { name: updates.name } : {}),
@@ -1029,9 +1086,10 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
           ...(updates.retentionDays !== undefined ? { retentionDays: updates.retentionDays } : {})
         }
       });
+      return this.mapPrismaProject(updated);
     } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.updateProject(id, updates);
+      if (isRecordNotFoundError(error)) return null;
+      throw error;
     }
   }
 
@@ -1040,127 +1098,208 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
       await this.prisma.project.delete({ where: { id } });
       return true;
     } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.deleteProject(id);
+      if (isRecordNotFoundError(error)) return false;
+      throw error;
     }
   }
 
   async listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]> {
-    try {
-      return await (this.prisma as any).projectMember.findMany({
-        where: { projectId },
-        orderBy: { createdAt: "asc" }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listProjectMembers(projectId);
-    }
+    const rows = await this.prisma.projectMember.findMany({
+      where: { projectId },
+      orderBy: { createdAt: "asc" }
+    });
+    return rows.map((m: any) => ({
+      id: m.id,
+      projectId: m.projectId,
+      userId: m.userId ?? undefined,
+      email: m.email,
+      role: (m.role === "owner" || m.role === "admin" ? m.role : "member") as ProjectMemberRecord["role"],
+      createdAt: new Date(m.createdAt)
+    }));
   }
 
   async addProjectMember(projectId: string, email: string, role: "owner" | "admin" | "member" = "member", userId?: string): Promise<ProjectMemberRecord> {
-    try {
-      return await (this.prisma as any).projectMember.upsert({
-        where: { projectId_email: { projectId, email } },
-        update: { role, ...(userId ? { userId } : {}) },
-        create: { projectId, email, role, userId: userId || null }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.addProjectMember(projectId, email, role, userId);
-    }
+    const row = await this.prisma.projectMember.upsert({
+      where: { projectId_email: { projectId, email } },
+      update: { role, ...(userId ? { userId } : {}) },
+      create: { projectId, email, role, userId: userId || null }
+    });
+    return {
+      id: row.id,
+      projectId: row.projectId,
+      userId: row.userId ?? undefined,
+      email: row.email,
+      role: (row.role === "owner" || row.role === "admin" ? row.role : "member") as ProjectMemberRecord["role"],
+      createdAt: new Date(row.createdAt)
+    };
   }
 
   async removeProjectMember(projectId: string, memberId: string): Promise<boolean> {
-    try {
-      const target = await (this.prisma as any).projectMember.findFirst({ where: { id: memberId, projectId } });
-      if (!target) return false;
-      if (target.role === "owner") {
-        const ownerCount = await (this.prisma as any).projectMember.count({ where: { projectId, role: "owner" } });
-        if (ownerCount <= 1) throw new Error("Cannot remove the last owner of the project.");
-      }
-      await (this.prisma as any).projectMember.delete({ where: { id: memberId } });
-      return true;
-    } catch (err: any) {
-      if (err?.message?.includes("last owner")) throw err;
-      if (process.env.NODE_ENV === "production") throw err;
-      return this.inMemory.removeProjectMember(projectId, memberId);
+    const target = await this.prisma.projectMember.findFirst({ where: { id: memberId, projectId } });
+    if (!target) return false;
+    if (target.role === "owner") {
+      const ownerCount = await this.prisma.projectMember.count({ where: { projectId, role: "owner" } });
+      if (ownerCount <= 1) throw new Error("Cannot remove the last owner of the project.");
     }
+    await this.prisma.projectMember.delete({ where: { id: memberId } });
+    return true;
   }
 
   async ingestSpans(spans: IngestSpanInput[]): Promise<SpanRecord[]> {
-    return this.inMemory.ingestSpans(spans);
+    const results: SpanRecord[] = [];
+    for (const s of spans) {
+      const durationMs = s.durationMs !== undefined
+        ? s.durationMs
+        : Math.max(0, s.endTime.getTime() - s.startTime.getTime());
+
+      const row = await this.prisma.traceSpan.upsert({
+        where: {
+          projectId_traceId_spanId: {
+            projectId: s.projectId,
+            traceId: s.traceId,
+            spanId: s.spanId
+          }
+        },
+        update: {},
+        create: {
+          traceId: s.traceId,
+          spanId: s.spanId,
+          parentSpanId: s.parentSpanId || null,
+          projectId: s.projectId,
+          serviceName: s.serviceName,
+          name: s.name,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          durationMs,
+          statusCode: s.statusCode || "unset",
+          statusMessage: s.statusMessage || null,
+          attributes: (s.attributes || {}) as any,
+          events: s.events
+            ? (s.events.map((e) => ({
+                name: e.name,
+                timestamp: e.timestamp instanceof Date ? e.timestamp.toISOString() : String(e.timestamp),
+                attributes: e.attributes || {}
+              })) as any)
+            : undefined
+        }
+      });
+      results.push(this.mapPrismaSpan(row));
+    }
+    return results;
   }
 
-  async listTraces(filters: any): Promise<TraceSummary[]> {
-    return this.inMemory.listTraces(filters);
+  async listTraces(filters: {
+    projectId: string;
+    serviceName?: string;
+    status?: string;
+    minDurationMs?: number;
+    limit?: number;
+  }): Promise<TraceSummary[]> {
+    const rows = await this.prisma.traceSpan.findMany({
+      where: { projectId: filters.projectId },
+      orderBy: { startTime: "asc" }
+    });
+    const projectSpans = rows.map((r) => this.mapPrismaSpan(r));
+    const traceMap = new Map<string, SpanRecord[]>();
+    for (const span of projectSpans) {
+      if (!traceMap.has(span.traceId)) {
+        traceMap.set(span.traceId, []);
+      }
+      traceMap.get(span.traceId)!.push(span);
+    }
+
+    const summaries: TraceSummary[] = [];
+    for (const [traceId, spans] of traceMap.entries()) {
+      spans.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
+      const rootSpan = spans.find((s) => !s.parentSpanId) || spans[0];
+      const services = new Set(spans.map((s) => s.serviceName));
+      const hasError = spans.some((s) => s.statusCode === "error");
+      const startTime = spans[0].startTime;
+      const latestEndTime = new Date(Math.max(...spans.map((s) => s.endTime.getTime())));
+      const durationMs = Math.max(0, latestEndTime.getTime() - startTime.getTime());
+
+      if (filters.serviceName && !services.has(filters.serviceName)) continue;
+      if (filters.status === "error" && !hasError) continue;
+      if (filters.status === "ok" && hasError) continue;
+      if (filters.minDurationMs && durationMs < filters.minDurationMs) continue;
+
+      summaries.push({
+        traceId,
+        projectId: filters.projectId,
+        rootSpanName: rootSpan.name,
+        serviceName: rootSpan.serviceName,
+        serviceCount: services.size,
+        spanCount: spans.length,
+        durationMs,
+        hasError,
+        startTime
+      });
+    }
+
+    summaries.sort((a, b) => b.startTime.getTime() - a.startTime.getTime());
+    return summaries.slice(0, filters.limit ?? 50);
   }
 
   async findTraceSpans(projectId: string, traceId: string): Promise<SpanRecord[]> {
-    return this.inMemory.findTraceSpans(projectId, traceId);
+    const rows = await this.prisma.traceSpan.findMany({
+      where: { projectId, traceId },
+      orderBy: { startTime: "asc" }
+    });
+    return rows.map((r) => this.mapPrismaSpan(r));
   }
 
   async createIncident(data: CreateIncidentInput): Promise<IncidentRecord> {
-    try {
-      if (data.eventId) {
-        const existingEvent = await (this.prisma as any).incident.findFirst({
-          where: { projectId: data.projectId, eventId: data.eventId }
-        });
-        if (existingEvent) {
-          return { ...existingEvent, deduplicated: true };
-        }
-      }
-      const existingFp = await (this.prisma as any).incident.findFirst({
-        where: { projectId: data.projectId, fingerprint: data.fingerprint }
+    if (data.eventId) {
+      const existingEvent = await this.prisma.incident.findFirst({
+        where: { projectId: data.projectId, eventId: data.eventId }
       });
-      if (existingFp) {
-        const updated = await (this.prisma as any).incident.update({
-          where: { id: existingFp.id },
-          data: {
-            occurrences: (existingFp.occurrences || 1) + (data.occurrences || 1),
-            lastSeenAt: data.occurredAt || new Date(),
-            ...(data.serviceName ? { serviceName: data.serviceName } : {}),
-            ...(data.instanceId ? { instanceId: data.instanceId } : {})
-          }
-        });
-        return { ...updated, deduplicated: false };
+      if (existingEvent) {
+        return { ...existingEvent, deduplicated: true };
       }
-      const created = await (this.prisma as any).incident.create({
-        data: {
-          projectId: data.projectId,
-          fingerprint: data.fingerprint,
-          eventId: data.eventId || null,
-          eventType: data.eventType,
-          exceptionType: data.exceptionType,
-          message: data.message,
-          stackTrace: data.stackTrace,
-          environment: data.environment,
-          release: data.release,
-          serviceName: data.serviceName || (data.context?.tags as any)?.service || null,
-          instanceId: data.instanceId || (data.context?.instanceId as string) || null,
-          occurrences: data.occurrences || 1,
-          lastSeenAt: data.occurredAt,
-          runtime: data.runtime as any,
-          context: data.context as any,
-          occurredAt: data.occurredAt,
-          status: data.status || "unresolved"
-        }
-      });
-      return { ...created, deduplicated: false };
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createIncident(data);
     }
+    const existingFp = await this.prisma.incident.findFirst({
+      where: { projectId: data.projectId, fingerprint: data.fingerprint }
+    });
+    if (existingFp) {
+      const updated = await this.prisma.incident.update({
+        where: { id: existingFp.id },
+        data: {
+          occurrences: (existingFp.occurrences || 1) + (data.occurrences || 1),
+          lastSeenAt: data.occurredAt || new Date(),
+          ...(data.serviceName ? { serviceName: data.serviceName } : {}),
+          ...(data.instanceId ? { instanceId: data.instanceId } : {})
+        }
+      });
+      return { ...updated, deduplicated: false };
+    }
+    const created = await this.prisma.incident.create({
+      data: {
+        projectId: data.projectId,
+        fingerprint: data.fingerprint,
+        eventId: data.eventId || null,
+        eventType: data.eventType,
+        exceptionType: data.exceptionType,
+        message: data.message,
+        stackTrace: data.stackTrace,
+        environment: data.environment,
+        release: data.release,
+        serviceName: data.serviceName || (data.context?.tags as any)?.service || null,
+        instanceId: data.instanceId || (data.context?.instanceId as string) || null,
+        occurrences: data.occurrences || 1,
+        lastSeenAt: data.occurredAt,
+        runtime: data.runtime as any,
+        context: data.context as any,
+        occurredAt: data.occurredAt,
+        status: data.status || "unresolved"
+      }
+    });
+    return { ...created, deduplicated: false };
   }
 
   async findIncidentById(id: string): Promise<IncidentRecord | null> {
-    try {
-      return await this.prisma.incident.findUnique({
-        where: { id }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findIncidentById(id);
-    }
+    return await this.prisma.incident.findUnique({
+      where: { id }
+    });
   }
 
   async listIncidents(filters?: {
@@ -1168,83 +1307,71 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     environment?: string;
     release?: string;
     status?: string;
+    service?: string;
+    severity?: string;
+    search?: string;
+    cursor?: string;
     limit?: number;
   }): Promise<IncidentRecord[]> {
-    try {
-      return await this.prisma.incident.findMany({
-        where: {
-          projectId: filters?.projectId,
-          environment: filters?.environment,
-          release: filters?.release,
-          status: filters?.status
-        },
-        orderBy: { occurredAt: "desc" },
-        take: filters?.limit ?? 50
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listIncidents(filters);
-    }
+    const search = filters?.search?.trim();
+    const where: any = {
+      ...(filters?.projectId ? { projectId: filters.projectId } : {}),
+      ...(filters?.environment ? { environment: filters.environment } : {}),
+      ...(filters?.release ? { release: filters.release } : {}),
+      ...(filters?.status ? { status: filters.status } : {}),
+      ...(filters?.service ? { serviceName: filters.service } : {}),
+      ...(search
+        ? {
+            OR: [
+              { message: { contains: search, mode: "insensitive" } },
+              { exceptionType: { contains: search, mode: "insensitive" } },
+              { stackTrace: { contains: search, mode: "insensitive" } }
+            ]
+          }
+        : {})
+    };
+
+    return await this.prisma.incident.findMany({
+      where,
+      ...(filters?.cursor ? { cursor: { id: filters.cursor }, skip: 1 } : {}),
+      orderBy: { occurredAt: "desc" },
+      take: filters?.limit ?? 50
+    });
   }
 
   // --- Website Bug Scanner methods ---
   async createWebsite(data: { projectId: string; domain: string; normalizedBaseUrl: string; createdBy?: string }): Promise<WebsiteRecord> {
-    try {
-      const token = `tp_verify_${crypto.randomBytes(16).toString("hex")}`;
-      return await (this.prisma as any).website.create({
-        data: {
-          projectId: data.projectId,
-          domain: data.domain,
-          normalizedBaseUrl: data.normalizedBaseUrl,
-          createdBy: data.createdBy,
-          verificationToken: token,
-          verificationStatus: "pending",
-          verificationMethod: "token"
-        }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createWebsite(data);
-    }
+    const token = `tp_verify_${crypto.randomBytes(16).toString("hex")}`;
+    return await this.prisma.website.create({
+      data: {
+        projectId: data.projectId,
+        domain: data.domain,
+        normalizedBaseUrl: data.normalizedBaseUrl,
+        createdBy: data.createdBy,
+        verificationToken: token,
+        verificationStatus: "pending",
+        verificationMethod: "token"
+      }
+    });
   }
 
   async findWebsiteById(id: string): Promise<WebsiteRecord | null> {
-    try {
-      return await (this.prisma as any).website.findUnique({ where: { id } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findWebsiteById(id);
-    }
+    return await this.prisma.website.findUnique({ where: { id } });
   }
 
   async findWebsiteByDomain(projectId: string, domain: string): Promise<WebsiteRecord | null> {
-    try {
-      return await (this.prisma as any).website.findFirst({ where: { projectId, domain } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findWebsiteByDomain(projectId, domain);
-    }
+    return await this.prisma.website.findFirst({ where: { projectId, domain } });
   }
 
   async listWebsitesByProject(projectId: string): Promise<WebsiteRecord[]> {
-    try {
-      return await (this.prisma as any).website.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listWebsitesByProject(projectId);
-    }
+    return await this.prisma.website.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
   }
 
   async updateWebsiteVerification(id: string, status: string, verifiedAt?: Date): Promise<WebsiteRecord> {
-    try {
-      return await (this.prisma as any).website.update({
-        where: { id },
-        data: { verificationStatus: status, verifiedAt: verifiedAt || (status === "verified" ? new Date() : null) }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.updateWebsiteVerification(id, status, verifiedAt);
-    }
+    return await this.prisma.website.update({
+      where: { id },
+      data: { verificationStatus: status, verifiedAt: verifiedAt || (status === "verified" ? new Date() : null) }
+    });
   }
 
   async createWebsiteScan(data: {
@@ -1254,62 +1381,37 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     scanType?: string;
     configurationJson: any;
   }): Promise<WebsiteScanRecord> {
-    try {
-      return await (this.prisma as any).websiteScan.create({
-        data: {
-          websiteId: data.websiteId,
-          projectId: data.projectId,
-          initiatedBy: data.initiatedBy,
-          scanType: data.scanType || "quick",
-          status: "pending",
-          configurationJson: data.configurationJson,
-          pagesDiscovered: 0,
-          pagesScanned: 0
-        }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createWebsiteScan(data);
-    }
+    return await this.prisma.websiteScan.create({
+      data: {
+        websiteId: data.websiteId,
+        projectId: data.projectId,
+        initiatedBy: data.initiatedBy,
+        scanType: data.scanType || "quick",
+        status: "pending",
+        configurationJson: data.configurationJson,
+        pagesDiscovered: 0,
+        pagesScanned: 0
+      }
+    });
   }
 
   async findScanById(id: string): Promise<WebsiteScanRecord | null> {
-    try {
-      return await (this.prisma as any).websiteScan.findUnique({ where: { id } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findScanById(id);
-    }
+    return await this.prisma.websiteScan.findUnique({ where: { id } });
   }
 
   async listScansByWebsite(websiteId: string): Promise<WebsiteScanRecord[]> {
-    try {
-      return await (this.prisma as any).websiteScan.findMany({ where: { websiteId }, orderBy: { createdAt: "desc" } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listScansByWebsite(websiteId);
-    }
+    return await this.prisma.websiteScan.findMany({ where: { websiteId }, orderBy: { createdAt: "desc" } });
   }
 
   async listScansByProject(projectId: string): Promise<WebsiteScanRecord[]> {
-    try {
-      return await (this.prisma as any).websiteScan.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listScansByProject(projectId);
-    }
+    return await this.prisma.websiteScan.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } });
   }
 
   async updateScanProgress(id: string, progress: { status?: string; pagesDiscovered?: number; pagesScanned?: number; healthScore?: number; coverageJson?: any; errorSummary?: string; startedAt?: Date; completedAt?: Date }): Promise<WebsiteScanRecord> {
-    try {
-      return await (this.prisma as any).websiteScan.update({
-        where: { id },
-        data: progress
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.updateScanProgress(id, progress);
-    }
+    return await this.prisma.websiteScan.update({
+      where: { id },
+      data: progress
+    });
   }
 
   async createScannedPage(data: {
@@ -1322,21 +1424,11 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     scanStatus?: string;
     errorMessage?: string;
   }): Promise<ScannedPageRecord> {
-    try {
-      return await (this.prisma as any).scannedPage.create({ data });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createScannedPage(data);
-    }
+    return await this.prisma.scannedPage.create({ data });
   }
 
   async listScannedPages(scanId: string): Promise<ScannedPageRecord[]> {
-    try {
-      return await (this.prisma as any).scannedPage.findMany({ where: { scanId }, orderBy: { scannedAt: "asc" } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listScannedPages(scanId);
-    }
+    return await this.prisma.scannedPage.findMany({ where: { scanId }, orderBy: { scannedAt: "asc" } });
   }
 
   async createScanFinding(data: {
@@ -1357,50 +1449,30 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     suggestedFix?: string;
     aiAnalysisJson?: any;
   }): Promise<ScanFindingRecord> {
-    try {
-      return await (this.prisma as any).scanFinding.create({ data });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createScanFinding(data);
-    }
+    return await this.prisma.scanFinding.create({ data });
   }
 
   async findScanFindingById(id: string): Promise<ScanFindingRecord | null> {
-    try {
-      return await (this.prisma as any).scanFinding.findUnique({ where: { id } });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findScanFindingById(id);
-    }
+    return await this.prisma.scanFinding.findUnique({ where: { id } });
   }
 
   async listScanFindings(scanId: string, filters?: { category?: string; severity?: string; verificationStatus?: string }): Promise<ScanFindingRecord[]> {
-    try {
-      return await (this.prisma as any).scanFinding.findMany({
-        where: {
-          scanId,
-          category: filters?.category,
-          severity: filters?.severity,
-          verificationStatus: filters?.verificationStatus
-        },
-        orderBy: { createdAt: "desc" }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.listScanFindings(scanId, filters);
-    }
+    return await this.prisma.scanFinding.findMany({
+      where: {
+        scanId,
+        category: filters?.category,
+        severity: filters?.severity,
+        verificationStatus: filters?.verificationStatus
+      },
+      orderBy: { createdAt: "desc" }
+    });
   }
 
   async updateScanFindingIncident(findingId: string, incidentId: string): Promise<ScanFindingRecord> {
-    try {
-      return await (this.prisma as any).scanFinding.update({
-        where: { id: findingId },
-        data: { incidentId }
-      });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.updateScanFindingIncident(findingId, incidentId);
-    }
+    return await this.prisma.scanFinding.update({
+      where: { id: findingId },
+      data: { incidentId }
+    });
   }
 
   async createScanReport(data: {
@@ -1410,72 +1482,241 @@ export class PrismaTracePilotRepository implements ITracePilotRepository {
     coverageJson: any;
     exportStorageKey?: string;
   }): Promise<ScanReportRecord> {
-    try {
-      return await (this.prisma as any).scanReport.create({ data });
-    } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.createScanReport(data);
-    }
+    return await this.prisma.scanReport.create({ data });
   }
 
   async findScanReportByScanId(scanId: string): Promise<ScanReportRecord | null> {
+    return await this.prisma.scanReport.findUnique({ where: { scanId } });
+  }
+
+  // Code Evidence (PostgreSQL via Prisma)
+  async upsertCodeEvidence(chunks: CodeEvidenceRecord[]): Promise<number> {
+    if (chunks.length === 0) return 0;
+    await this.prisma.$transaction(
+      chunks.map((chunk) =>
+        this.prisma.codeEvidence.upsert({
+          where: { id: chunk.id },
+          update: {
+            repo: chunk.repo,
+            commitSha: chunk.commitSha,
+            filePath: chunk.filePath,
+            contentHash: chunk.contentHash,
+            chunkIndex: chunk.chunkIndex,
+            startLine: chunk.startLine,
+            endLine: chunk.endLine,
+            content: chunk.content,
+            embeddingModel: chunk.embeddingModel
+          },
+          create: {
+            id: chunk.id,
+            projectId: chunk.projectId,
+            repo: chunk.repo,
+            commitSha: chunk.commitSha,
+            filePath: chunk.filePath,
+            contentHash: chunk.contentHash,
+            chunkIndex: chunk.chunkIndex,
+            startLine: chunk.startLine,
+            endLine: chunk.endLine,
+            content: chunk.content,
+            embeddingModel: chunk.embeddingModel,
+            createdAt: chunk.createdAt
+          }
+        })
+      )
+    );
+    return chunks.length;
+  }
+
+  async findCodeEvidenceById(id: string): Promise<CodeEvidenceRecord | null> {
+    return await this.prisma.codeEvidence.findUnique({ where: { id } });
+  }
+
+  async findCodeEvidenceByRevision(projectId: string, commitSha: string): Promise<CodeEvidenceRecord[]> {
+    return await this.prisma.codeEvidence.findMany({
+      where: { projectId, commitSha },
+      orderBy: [{ filePath: "asc" }, { chunkIndex: "asc" }]
+    });
+  }
+
+  async findCodeEvidenceByFile(projectId: string, filePath: string, commitSha?: string): Promise<CodeEvidenceRecord[]> {
+    return await this.prisma.codeEvidence.findMany({
+      where: {
+        projectId,
+        filePath,
+        ...(commitSha ? { commitSha } : {})
+      },
+      orderBy: { chunkIndex: "asc" }
+    });
+  }
+
+  async listCodeEvidence(projectId: string): Promise<CodeEvidenceRecord[]> {
+    return await this.prisma.codeEvidence.findMany({
+      where: { projectId },
+      orderBy: [{ filePath: "asc" }, { chunkIndex: "asc" }]
+    });
+  }
+
+  async pruneStaleEvidence(projectId: string, commitSha: string, activeFilePaths: string[]): Promise<number> {
+    const res = await this.prisma.codeEvidence.deleteMany({
+      where: {
+        projectId,
+        commitSha,
+        ...(activeFilePaths.length > 0 ? { filePath: { notIn: activeFilePaths } } : {})
+      }
+    });
+    return res.count;
+  }
+
+  // Ingestion Jobs (PostgreSQL via Prisma)
+  async createIngestionJob(data: Omit<IngestionJobRecord, "id" | "createdAt">): Promise<IngestionJobRecord> {
+    const created = await this.prisma.ingestionJob.create({
+      data: {
+        projectId: data.projectId,
+        repo: data.repo,
+        commitSha: data.commitSha,
+        commitTime: data.commitTime ?? null,
+        commitAuthor: data.commitAuthor ?? null,
+        changedFilesJson: data.changedFiles ? (data.changedFiles as any) : undefined,
+        environment: data.environment ?? null,
+        status: data.status,
+        filesProcessed: data.filesProcessed,
+        chunksCreated: data.chunksCreated,
+        error: data.error ?? null,
+        startedAt: data.startedAt ?? null,
+        completedAt: data.completedAt ?? null
+      }
+    });
+    return this.mapPrismaIngestionJob(created);
+  }
+
+  async updateIngestionJob(id: string, updates: Partial<IngestionJobRecord>): Promise<IngestionJobRecord | null> {
     try {
-      return await (this.prisma as any).scanReport.findUnique({ where: { scanId } });
+      const updated = await this.prisma.ingestionJob.update({
+        where: { id },
+        data: {
+          ...(updates.status !== undefined ? { status: updates.status } : {}),
+          ...(updates.filesProcessed !== undefined ? { filesProcessed: updates.filesProcessed } : {}),
+          ...(updates.chunksCreated !== undefined ? { chunksCreated: updates.chunksCreated } : {}),
+          ...(updates.error !== undefined ? { error: updates.error } : {}),
+          ...(updates.startedAt !== undefined ? { startedAt: updates.startedAt } : {}),
+          ...(updates.completedAt !== undefined ? { completedAt: updates.completedAt } : {}),
+          ...(updates.commitTime !== undefined ? { commitTime: updates.commitTime } : {}),
+          ...(updates.commitAuthor !== undefined ? { commitAuthor: updates.commitAuthor } : {}),
+          ...(updates.changedFiles !== undefined ? { changedFilesJson: updates.changedFiles as any } : {}),
+          ...(updates.environment !== undefined ? { environment: updates.environment } : {})
+        }
+      });
+      return this.mapPrismaIngestionJob(updated);
     } catch (error) {
-      if (process.env.NODE_ENV === "production") throw error;
-      return this.inMemory.findScanReportByScanId(scanId);
+      if (isRecordNotFoundError(error)) return null;
+      throw error;
     }
   }
 
-  // Code Evidence Delegation
-  async upsertCodeEvidence(chunks: CodeEvidenceRecord[]): Promise<number> {
-    return this.inMemory.upsertCodeEvidence(chunks);
-  }
-  async findCodeEvidenceById(id: string): Promise<CodeEvidenceRecord | null> {
-    return this.inMemory.findCodeEvidenceById(id);
-  }
-  async findCodeEvidenceByRevision(projectId: string, commitSha: string): Promise<CodeEvidenceRecord[]> {
-    return this.inMemory.findCodeEvidenceByRevision(projectId, commitSha);
-  }
-  async findCodeEvidenceByFile(projectId: string, filePath: string, commitSha?: string): Promise<CodeEvidenceRecord[]> {
-    return this.inMemory.findCodeEvidenceByFile(projectId, filePath, commitSha);
-  }
-  async listCodeEvidence(projectId: string): Promise<CodeEvidenceRecord[]> {
-    return this.inMemory.listCodeEvidence(projectId);
-  }
-  async pruneStaleEvidence(projectId: string, commitSha: string, activeFilePaths: string[]): Promise<number> {
-    return this.inMemory.pruneStaleEvidence(projectId, commitSha, activeFilePaths);
-  }
-
-  // Ingestion Jobs Delegation
-  async createIngestionJob(data: Omit<IngestionJobRecord, "id" | "createdAt">): Promise<IngestionJobRecord> {
-    return this.inMemory.createIngestionJob(data);
-  }
-  async updateIngestionJob(id: string, updates: Partial<IngestionJobRecord>): Promise<IngestionJobRecord | null> {
-    return this.inMemory.updateIngestionJob(id, updates);
-  }
   async findIngestionJobById(id: string): Promise<IngestionJobRecord | null> {
-    return this.inMemory.findIngestionJobById(id);
-  }
-  async listIngestionJobs(projectId: string): Promise<IngestionJobRecord[]> {
-    return this.inMemory.listIngestionJobs(projectId);
+    const row = await this.prisma.ingestionJob.findUnique({ where: { id } });
+    return row ? this.mapPrismaIngestionJob(row) : null;
   }
 
-  // Analysis Jobs & Feedback Delegation
+  async listIngestionJobs(projectId: string): Promise<IngestionJobRecord[]> {
+    const rows = await this.prisma.ingestionJob.findMany({
+      where: { projectId },
+      orderBy: { createdAt: "desc" }
+    });
+    return rows.map((j) => this.mapPrismaIngestionJob(j));
+  }
+
+  // Analysis Jobs & Feedback (PostgreSQL via Prisma)
   async createAnalysisJob(data: Omit<AnalysisJobRecord, "id" | "createdAt">): Promise<AnalysisJobRecord> {
-    return this.inMemory.createAnalysisJob(data);
+    const created = await this.prisma.analysisJob.create({
+      data: {
+        incidentId: data.incidentId,
+        projectId: data.projectId,
+        status: data.status,
+        summary: data.summary ?? null,
+        rootCause: data.rootCause ?? null,
+        supportLevel: data.supportLevel ?? null,
+        alternativeHypothesesJson: (data.alternativeHypotheses ?? []) as any,
+        suggestedFix: data.suggestedFix ?? null,
+        validationStepsJson: (data.validationSteps ?? []) as any,
+        patchDiff: data.patchDiff ?? null,
+        uncertainty: data.uncertainty ?? null,
+        evidenceRefsJson: (data.evidenceRefs ?? []) as any,
+        modelVersion: data.modelVersion ?? null,
+        rankingVersion: data.rankingVersion ?? null,
+        patchValidationStatus: data.patchValidationStatus ?? "Not run",
+        isRootCauseConfirmed: data.isRootCauseConfirmed ?? false,
+        manifestId: data.manifestId ?? null,
+        manifestJson: data.manifestJson ? (data.manifestJson as any) : undefined,
+        error: data.error ?? null,
+        feedbackJson: data.feedback ? (data.feedback as any) : undefined,
+        completedAt: data.completedAt ?? null
+      }
+    });
+    return this.mapPrismaAnalysisJob(created);
   }
+
   async updateAnalysisJob(id: string, updates: Partial<AnalysisJobRecord>): Promise<AnalysisJobRecord | null> {
-    return this.inMemory.updateAnalysisJob(id, updates);
+    try {
+      const updated = await this.prisma.analysisJob.update({
+        where: { id },
+        data: {
+          ...(updates.status !== undefined ? { status: updates.status } : {}),
+          ...(updates.summary !== undefined ? { summary: updates.summary } : {}),
+          ...(updates.rootCause !== undefined ? { rootCause: updates.rootCause } : {}),
+          ...(updates.supportLevel !== undefined ? { supportLevel: updates.supportLevel } : {}),
+          ...(updates.alternativeHypotheses !== undefined ? { alternativeHypothesesJson: updates.alternativeHypotheses as any } : {}),
+          ...(updates.suggestedFix !== undefined ? { suggestedFix: updates.suggestedFix } : {}),
+          ...(updates.validationSteps !== undefined ? { validationStepsJson: updates.validationSteps as any } : {}),
+          ...(updates.patchDiff !== undefined ? { patchDiff: updates.patchDiff } : {}),
+          ...(updates.uncertainty !== undefined ? { uncertainty: updates.uncertainty } : {}),
+          ...(updates.evidenceRefs !== undefined ? { evidenceRefsJson: updates.evidenceRefs as any } : {}),
+          ...(updates.modelVersion !== undefined ? { modelVersion: updates.modelVersion } : {}),
+          ...(updates.rankingVersion !== undefined ? { rankingVersion: updates.rankingVersion } : {}),
+          ...(updates.patchValidationStatus !== undefined ? { patchValidationStatus: updates.patchValidationStatus } : {}),
+          ...(updates.isRootCauseConfirmed !== undefined ? { isRootCauseConfirmed: updates.isRootCauseConfirmed } : {}),
+          ...(updates.manifestId !== undefined ? { manifestId: updates.manifestId } : {}),
+          ...(updates.manifestJson !== undefined ? { manifestJson: updates.manifestJson as any } : {}),
+          ...(updates.error !== undefined ? { error: updates.error } : {}),
+          ...(updates.feedback !== undefined ? { feedbackJson: updates.feedback as any } : {}),
+          ...(updates.completedAt !== undefined ? { completedAt: updates.completedAt } : {})
+        }
+      });
+      return this.mapPrismaAnalysisJob(updated);
+    } catch (error) {
+      if (isRecordNotFoundError(error)) return null;
+      throw error;
+    }
   }
+
   async findAnalysisJobById(id: string): Promise<AnalysisJobRecord | null> {
-    return this.inMemory.findAnalysisJobById(id);
+    const row = await this.prisma.analysisJob.findUnique({ where: { id } });
+    return row ? this.mapPrismaAnalysisJob(row) : null;
   }
+
   async listAnalysisJobsByIncident(incidentId: string): Promise<AnalysisJobRecord[]> {
-    return this.inMemory.listAnalysisJobsByIncident(incidentId);
+    const rows = await this.prisma.analysisJob.findMany({
+      where: { incidentId },
+      orderBy: { createdAt: "desc" }
+    });
+    return rows.map((j) => this.mapPrismaAnalysisJob(j));
   }
+
   async saveAnalysisFeedback(jobId: string, feedback: { helpful: boolean; score?: number; comment?: string }): Promise<AnalysisJobRecord | null> {
-    return this.inMemory.saveAnalysisFeedback(jobId, feedback);
+    const payload = {
+      ...feedback,
+      submittedAt: new Date().toISOString()
+    };
+    try {
+      const updated = await this.prisma.analysisJob.update({
+        where: { id: jobId },
+        data: { feedbackJson: payload as any }
+      });
+      return this.mapPrismaAnalysisJob(updated);
+    } catch (error) {
+      if (isRecordNotFoundError(error)) return null;
+      throw error;
+    }
   }
 }
 
@@ -1890,6 +2131,11 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
     this.services = this.services.filter((s) => s.projectId !== id);
     this.serviceInstances = this.serviceInstances.filter((inst) => inst.projectId !== id);
     this.credentialAudits = this.credentialAudits.filter((a) => a.projectId !== id);
+    this.codeEvidence = this.codeEvidence.filter((e) => e.projectId !== id);
+    this.ingestionJobs = this.ingestionJobs.filter((j) => j.projectId !== id);
+    this.analysisJobs = this.analysisJobs.filter((j) => j.projectId !== id);
+    this.websites = this.websites.filter((w) => w.projectId !== id);
+    this.scans = this.scans.filter((s) => s.projectId !== id);
     return true;
   }
 
@@ -2454,11 +2700,17 @@ export class InMemoryTracePilotRepository implements ITracePilotRepository {
   }
 }
 
-// Active repository instance. Uses InMemory when auth/database is paused, else Prisma.
-let currentRepository: ITracePilotRepository =
-  process.env.PAUSE_AUTH === "true"
-    ? new InMemoryTracePilotRepository()
-    : new PrismaTracePilotRepository();
+export function isExplicitInMemoryMode(): boolean {
+  if (process.env.NODE_ENV === "production") {
+    return false;
+  }
+  return process.env.USE_IN_MEMORY_DB === "true" || process.env.NODE_ENV === "test";
+}
+
+// Active repository instance. Uses InMemory only when explicitly enabled for tests or local USE_IN_MEMORY_DB=true.
+let currentRepository: ITracePilotRepository = isExplicitInMemoryMode()
+  ? new InMemoryTracePilotRepository()
+  : new PrismaTracePilotRepository();
 
 export function getRepository(): ITracePilotRepository {
   return currentRepository;
@@ -2466,4 +2718,58 @@ export function getRepository(): ITracePilotRepository {
 
 export function setRepository(repo: ITracePilotRepository): void {
   currentRepository = repo;
+}
+
+export interface DatabaseReadinessStatus {
+  status: "connected" | "in_memory" | "unavailable";
+  ready: boolean;
+  mode: "postgresql" | "in_memory";
+  message: string;
+}
+
+export async function checkDatabaseReadiness(): Promise<DatabaseReadinessStatus> {
+  const repo = getRepository();
+  if (repo instanceof InMemoryTracePilotRepository) {
+    if (process.env.NODE_ENV === "production") {
+      return {
+        status: "unavailable",
+        ready: false,
+        mode: "in_memory",
+        message: "In-memory repository is not permitted in production."
+      };
+    }
+    return {
+      status: "in_memory",
+      ready: true,
+      mode: "in_memory",
+      message: "Using explicit in-memory repository (PostgreSQL disabled for test/dev mode)."
+    };
+  }
+
+  const prisma = (repo as any).prisma as PrismaClient | undefined;
+  const client = prisma || getPrismaClient();
+
+  try {
+    await Promise.race([
+      client.$queryRaw`SELECT 1`,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new DatabaseUnavailableError("Database readiness probe timed out.")), 3000)
+      )
+    ]);
+    return {
+      status: "connected",
+      ready: true,
+      mode: "postgresql",
+      message: "PostgreSQL connection verified."
+    };
+  } catch (err) {
+    const safeMsg = err instanceof Error ? err.message.split("\n")[0].slice(0, 120) : "Unknown error";
+    console.error("[DB] Readiness check failed:", safeMsg);
+    return {
+      status: "unavailable",
+      ready: false,
+      mode: "postgresql",
+      message: "PostgreSQL database is unavailable or unreachable."
+    };
+  }
 }

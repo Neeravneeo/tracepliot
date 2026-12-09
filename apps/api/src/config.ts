@@ -14,6 +14,7 @@ export const ConfigSchema = z.object({
   TRACEPILOT_ENDPOINT: z.string().url().default("http://localhost:4000"),
   PAUSE_AUTH: z.string().optional(),
   DISABLE_AUTH: z.string().optional(),
+  USE_IN_MEMORY_DB: z.enum(["true", "false"]).optional().default("false"),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default("gemini-3.8-flash"),
   GEMINI_FALLBACK_MODEL: z.string().default("gemini-3.5-flash"),
@@ -54,6 +55,13 @@ export const ConfigSchema = z.object({
         code: z.ZodIssueCode.custom,
         message: "Authentication bypass (PAUSE_AUTH or DISABLE_AUTH) is strictly prohibited in production.",
         path: ["PAUSE_AUTH"]
+      });
+    }
+    if (data.USE_IN_MEMORY_DB === "true") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "USE_IN_MEMORY_DB=true is strictly prohibited in production.",
+        path: ["USE_IN_MEMORY_DB"]
       });
     }
   }

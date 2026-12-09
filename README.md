@@ -53,8 +53,8 @@ docker compose up -d
 ### Prerequisites
 - **Node.js**: v20.x or higher
 - **npm**: v10.x or higher
-- **PostgreSQL**: v15+ (or uses in-memory / Docker)
-- **Qdrant**: v1.11+ (or uses in-memory mock fallback)
+- **PostgreSQL**: v15+ (required by default; fails closed with HTTP `503` if unavailable unless `USE_IN_MEMORY_DB=true` is explicitly set in non-production)
+- **Qdrant**: v1.11+ (optional; falls back to lexical/in-repo candidate lookup when `QDRANT_URL` is omitted)
 
 ### Step 1: Install Dependencies
 ```bash
@@ -72,9 +72,10 @@ OPENROUTER_EMBEDDING_MODEL="nvidia/nemotron-3.5-embed-8b:free"
 EMBEDDING_DIMENSIONS=1024
 ```
 
-### Step 3: Generate Prisma Client & Migrate Database
+### Step 3: Generate Prisma Client & Apply Migrations
 ```bash
 npm --prefix apps/api run build
+npx prisma migrate deploy --schema=apps/api/prisma/schema.prisma
 ```
 
 ### Step 4: Run Services
@@ -93,17 +94,35 @@ npm --prefix demo start
 
 ## 🧪 Testing & Verification
 
-Run tests across all workspaces:
+Run verified unit/app tests and real PostgreSQL integration tests across workspaces:
 ```bash
-# Core API Suite (78 tests)
+# Core API Unit & App Suite (15 files, 102 tests; mocked/in-memory)
 npm --prefix apps/api test
 
-# SDK Client Suite (11 tests)
+# SDK Client Suite (1 file, 16 tests)
 npm --prefix packages/sdk test
 
-# Demo App End-to-End Suite (4 tests)
-npm --prefix demo test
+# Real PostgreSQL Integration Suite (requires isolated TEST_DATABASE_URL with migrations applied)
+TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/tracepilot_test?schema=public" npm --prefix apps/api run test:db
 ```
+Note: `GET /health/readiness` executes a live `SELECT 1` probe against PostgreSQL and returns `503 ServiceUnavailable` when the database is unreachable.
+
+---
+
+## 📌 Current Implementation Status & Known Limitations
+
+TracePilot is a collaborative university engineering project built by **Neerav Goyal** (`@Neeravneeo`) and **Nikunj Vaid** (`@nikunjvaid01`).
+
+### Implemented & Verified (Phase 2A Checkpoint)
+- **Multi-Tenant API & Credential Security**: Project-scoped JWT auth, HMAC-SHA-256 API keys, SDK vs. `source` key separation, rotation/expiry/revocation, and audit trails.
+- **SDK Connectivity & Ingestion**: `@neeravgoyal/tracepilot-sdk` service/instance registration, heartbeat state computation (`awaiting` / `connected` / `delayed` / `offline`), exception capture, deduplication, and trace span ingestion.
+- **PostgreSQL Persistence & Readiness**: Prisma persistence across restarts for `TraceSpan`, `CodeEvidence`, `IngestionJob`, `AnalysisJob` (including `manifestJson`), duplicate prevention, relational cascade deletes, and fail-closed `503` behavior on database outage (with explicit `USE_IN_MEMORY_DB=true` opt-in for isolated non-production tests).
+
+### Partially Implemented / Known Limitations
+- **Hybrid RAG Integration (Phase 1 Pending)**: Hybrid retrieval (`RagRetrievalService` BM25 + exact stack match + RRF + manifests) is implemented and unit-tested (`rag-hybrid.test.ts`), while `POST /api/v1/incidents/:incidentId/analyses` currently still calls `EvidenceRetrievalService` + `EvidenceRankingService` without passing a Git `repoPath` and coexists with legacy `/api/v1/incidents/:incidentId/analyze`.
+- **LLM Fallback Behavior**: When `OPENROUTER_API_KEY` is unconfigured, `AnalysisService` uses a deterministic `OfflineTestProvider` response rather than live LLM reasoning.
+- **Partial `503` Coverage**: Auth, incident, analysis, and `/health/readiness` endpoints map database connectivity failures to `503 ServiceUnavailable`, while some secondary handlers (e.g., trace ingestion/listing) still return `500` on database loss.
+- **Website Scanner & Demo Suite**: Website scanner SSRF and lifecycle tests pass under test mocks; live Qdrant, live OpenRouter, and demo end-to-end tests depend on external service configuration.
 
 ---
 
@@ -158,6 +177,7 @@ app.use(errorHandler());
 
 | Issue | Resolution |
 |---|---|
-| `Qdrant connection refused` | Verify Qdrant is running on port 6333 (`curl http://localhost:6333/healthz`). System falls back gracefully to in-memory cosine search if offline. |
+| `Qdrant connection refused` | Verify Qdrant is running on port 6333 (`curl http://localhost:6333/healthz`). Omit `QDRANT_URL` in local dev to disable vector queries cleanly. |
+| `PostgreSQL connection failed / 503` | Ensure PostgreSQL is running and migrations are applied (`prisma migrate deploy`), or set `USE_IN_MEMORY_DB=true` for isolated non-production testing. |
 | `Prisma Client not generated` | Run `npm --prefix apps/api run build` to regenerate the Prisma client for your local OS. |
 | `OpenRouter rate limit / 429` | TracePilot automatically applies exponential backoff with jitter and degrades gracefully to cached local RAG evidence. |

@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { getRepository } from "../db";
+import { getRepository, isDatabaseUnavailableError } from "../db";
 import { GoogleGenAI, Type } from "@google/genai";
 import { embedText } from "../embedding";
 import { getQdrantClient, QDRANT_COLLECTION } from "../qdrant";
@@ -902,167 +902,212 @@ export async function uploadIncidentHandler(req: Request, res: Response): Promis
 export async function getRankedEvidenceHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   const incidentId = req.params.incidentId;
-  const repo = getRepository();
 
-  const incident = await repo.findIncidentById(incidentId);
-  if (!incident) {
-    res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
-    return;
+  try {
+    const repo = getRepository();
+    const incident = await repo.findIncidentById(incidentId);
+    if (!incident) {
+      res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
+      return;
+    }
+
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
+    if (!authorized) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to access evidence for this incident." });
+      return;
+    }
+
+    const candidates = await evidenceRetrievalService.retrieveCandidates({
+      projectId: incident.projectId,
+      incident
+    });
+
+    const gitMetadata = gitMetadataService.extractMetadata({
+      environment: incident.environment,
+      service: (incident.context as any)?.service || "core"
+    });
+
+    const ranked = evidenceRankingService.rankCandidates({
+      candidates,
+      incident,
+      gitMetadata
+    });
+
+    res.json({
+      data: ranked,
+      total: ranked.length,
+      rankingVersion: "1.0.0",
+      coverage: ranked[0]?.coverage ?? 0,
+      lowCoverageGate: ranked[0]?.lowCoverageGate ?? true,
+      signalsAvailable: gitMetadata.signalsAvailable,
+      unavailableReasons: gitMetadata.unavailableReasons
+    });
+  } catch (err: unknown) {
+    console.error("[Incidents] Failed to retrieve ranked evidence:", err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to retrieve ranked evidence." });
   }
-
-  const authorized = await verifyIncidentAccess(incident, user.id);
-  if (!authorized) {
-    res.status(403).json({ error: "Forbidden", message: "Not authorized to access evidence for this incident." });
-    return;
-  }
-
-  const candidates = await evidenceRetrievalService.retrieveCandidates({
-    projectId: incident.projectId,
-    incident
-  });
-
-  const gitMetadata = gitMetadataService.extractMetadata({
-    environment: incident.environment,
-    service: (incident.context as any)?.service || "core"
-  });
-
-  const ranked = evidenceRankingService.rankCandidates({
-    candidates,
-    incident,
-    gitMetadata
-  });
-
-  res.json({
-    data: ranked,
-    total: ranked.length,
-    rankingVersion: "1.0.0",
-    coverage: ranked[0]?.coverage ?? 0,
-    lowCoverageGate: ranked[0]?.lowCoverageGate ?? true,
-    signalsAvailable: gitMetadata.signalsAvailable,
-    unavailableReasons: gitMetadata.unavailableReasons
-  });
 }
 
 export async function createAnalysisJobHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   const incidentId = req.params.incidentId;
-  const repo = getRepository();
 
-  const incident = await repo.findIncidentById(incidentId);
-  if (!incident) {
-    res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
-    return;
+  try {
+    const repo = getRepository();
+    const incident = await repo.findIncidentById(incidentId);
+    if (!incident) {
+      res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
+      return;
+    }
+
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
+    if (!authorized) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to analyze this incident." });
+      return;
+    }
+
+    const candidates = await evidenceRetrievalService.retrieveCandidates({
+      projectId: incident.projectId,
+      incident
+    });
+
+    const gitMetadata = gitMetadataService.extractMetadata({
+      environment: incident.environment,
+      service: (incident.context as any)?.service || "core"
+    });
+
+    const ranked = evidenceRankingService.rankCandidates({
+      candidates,
+      incident,
+      gitMetadata
+    });
+
+    const job = await analysisService.runAnalysis({
+      incident,
+      rankedEvidence: ranked
+    });
+
+    res.status(202).json({
+      message: "Analysis job accepted",
+      data: job
+    });
+  } catch (err: unknown) {
+    console.error("[Incidents] Failed to create analysis job:", err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to create analysis job." });
   }
-
-  const authorized = await verifyIncidentAccess(incident, user.id);
-  if (!authorized) {
-    res.status(403).json({ error: "Forbidden", message: "Not authorized to analyze this incident." });
-    return;
-  }
-
-  const candidates = await evidenceRetrievalService.retrieveCandidates({
-    projectId: incident.projectId,
-    incident
-  });
-
-  const gitMetadata = gitMetadataService.extractMetadata({
-    environment: incident.environment,
-    service: (incident.context as any)?.service || "core"
-  });
-
-  const ranked = evidenceRankingService.rankCandidates({
-    candidates,
-    incident,
-    gitMetadata
-  });
-
-  const job = await analysisService.runAnalysis({
-    incident,
-    rankedEvidence: ranked
-  });
-
-  res.status(202).json({
-    message: "Analysis job accepted",
-    data: job
-  });
 }
 
 export async function listAnalysisJobsHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   const incidentId = req.params.incidentId;
-  const repo = getRepository();
 
-  const incident = await repo.findIncidentById(incidentId);
-  if (!incident) {
-    res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
-    return;
+  try {
+    const repo = getRepository();
+    const incident = await repo.findIncidentById(incidentId);
+    if (!incident) {
+      res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
+      return;
+    }
+
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
+    if (!authorized) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to access analyses for this incident." });
+      return;
+    }
+
+    const jobs = await repo.listAnalysisJobsByIncident(incidentId);
+    res.json({ data: jobs, total: jobs.length });
+  } catch (err: unknown) {
+    console.error("[Incidents] Failed to list analysis jobs:", err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to list analysis jobs." });
   }
-
-  const authorized = await verifyIncidentAccess(incident, user.id);
-  if (!authorized) {
-    res.status(403).json({ error: "Forbidden", message: "Not authorized to access analyses for this incident." });
-    return;
-  }
-
-  const jobs = await repo.listAnalysisJobsByIncident(incidentId);
-  res.json({ data: jobs, total: jobs.length });
 }
 
 export async function getAnalysisJobHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   const { incidentId, jobId } = req.params;
-  const repo = getRepository();
 
-  const incident = await repo.findIncidentById(incidentId);
-  if (!incident) {
-    res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
-    return;
+  try {
+    const repo = getRepository();
+    const incident = await repo.findIncidentById(incidentId);
+    if (!incident) {
+      res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
+      return;
+    }
+
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
+    if (!authorized) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to access this analysis." });
+      return;
+    }
+
+    const job = await repo.findAnalysisJobById(jobId);
+    if (!job || job.incidentId !== incidentId) {
+      res.status(404).json({ error: "NotFound", message: `Analysis job ${jobId} not found.` });
+      return;
+    }
+
+    res.json({ data: job });
+  } catch (err: unknown) {
+    console.error("[Incidents] Failed to get analysis job:", err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to get analysis job." });
   }
-
-  const authorized = await verifyIncidentAccess(incident, user.id);
-  if (!authorized) {
-    res.status(403).json({ error: "Forbidden", message: "Not authorized to access this analysis." });
-    return;
-  }
-
-  const job = await repo.findAnalysisJobById(jobId);
-  if (!job || job.incidentId !== incidentId) {
-    res.status(404).json({ error: "NotFound", message: `Analysis job ${jobId} not found.` });
-    return;
-  }
-
-  res.json({ data: job });
 }
 
 export async function submitAnalysisFeedbackHandler(req: Request, res: Response): Promise<void> {
   const user = req.user!;
   const { incidentId, jobId } = req.params;
-  const repo = getRepository();
 
-  const incident = await repo.findIncidentById(incidentId);
-  if (!incident) {
-    res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
-    return;
+  try {
+    const repo = getRepository();
+    const incident = await repo.findIncidentById(incidentId);
+    if (!incident) {
+      res.status(404).json({ error: "NotFound", message: `Incident ${incidentId} not found.` });
+      return;
+    }
+
+    const authorized = await verifyIncidentAccess(incident, user.id, user.email);
+    if (!authorized) {
+      res.status(403).json({ error: "Forbidden", message: "Not authorized to submit feedback." });
+      return;
+    }
+
+    const { helpful, score, comment } = req.body || {};
+    if (typeof helpful !== "boolean") {
+      res.status(400).json({ error: "BadRequest", message: "Field 'helpful' (boolean) is required." });
+      return;
+    }
+
+    const updated = await repo.saveAnalysisFeedback(jobId, { helpful, score, comment });
+    if (!updated) {
+      res.status(404).json({ error: "NotFound", message: `Analysis job ${jobId} not found.` });
+      return;
+    }
+
+    res.json({ message: "Feedback recorded successfully", data: updated });
+  } catch (err: unknown) {
+    console.error("[Incidents] Failed to submit feedback:", err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to submit analysis feedback." });
   }
-
-  const authorized = await verifyIncidentAccess(incident, user.id);
-  if (!authorized) {
-    res.status(403).json({ error: "Forbidden", message: "Not authorized to submit feedback." });
-    return;
-  }
-
-  const { helpful, score, comment } = req.body || {};
-  if (typeof helpful !== "boolean") {
-    res.status(400).json({ error: "BadRequest", message: "Field 'helpful' (boolean) is required." });
-    return;
-  }
-
-  const updated = await repo.saveAnalysisFeedback(jobId, { helpful, score, comment });
-  if (!updated) {
-    res.status(404).json({ error: "NotFound", message: `Analysis job ${jobId} not found.` });
-    return;
-  }
-
-  res.json({ message: "Feedback recorded successfully", data: updated });
 }
 
