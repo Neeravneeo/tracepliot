@@ -35,6 +35,17 @@ describe("A03 — Configuration & Secret Containment", () => {
     }).toThrow("Authentication bypass (PAUSE_AUTH or DISABLE_AUTH) is strictly prohibited in production.");
   });
 
+  it("should strictly reject USE_IN_MEMORY_DB=true in production", () => {
+    expect(() => {
+      validateConfig({
+        NODE_ENV: "production",
+        JWT_SECRET: "a".repeat(32),
+        API_KEY_SECRET: "b".repeat(32),
+        USE_IN_MEMORY_DB: "true"
+      });
+    }).toThrow("USE_IN_MEMORY_DB=true is strictly prohibited in production.");
+  });
+
   it("should validate OpenRouter Nemotron 3.5 Embed 8B defaults in v2.2", () => {
     const config = validateConfig({
       NODE_ENV: "development",
