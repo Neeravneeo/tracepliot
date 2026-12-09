@@ -36,6 +36,10 @@ model Project {
   environments     Environment[]
   websites         Website[]
   scans            WebsiteScan[]
+  traceSpans       TraceSpan[]
+  codeEvidence     CodeEvidence[]
+  ingestionJobs    IngestionJob[]
+  analysisJobs     AnalysisJob[]
 
   @@map("projects")
 }
@@ -162,8 +166,9 @@ model Incident {
   context       Json?    @map("context_json")
   occurredAt    DateTime @map("occurred_at")
   lastSeenAt    DateTime @default(now()) @map("last_seen_at")
-  status        String   @default("unresolved")
-  createdAt     DateTime @default(now()) @map("created_at")
+  status        String        @default("unresolved")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  analysisJobs  AnalysisJob[]
 
   @@unique([projectId, eventId])
   @@index([projectId])
@@ -300,4 +305,108 @@ model ScanReport {
   exportStorageKey   String?     @map("export_storage_key")
 
   @@map("scan_reports")
+}
+
+model TraceSpan {
+  id            String   @id @default(uuid())
+  traceId       String   @map("trace_id")
+  spanId        String   @map("span_id")
+  parentSpanId  String?  @map("parent_span_id")
+  projectId     String   @map("project_id")
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  serviceName   String   @map("service_name")
+  name          String
+  startTime     DateTime @map("start_time")
+  endTime       DateTime @map("end_time")
+  durationMs    Int      @map("duration_ms")
+  statusCode    String   @default("unset") @map("status_code")
+  statusMessage String?  @map("status_message") @db.Text
+  attributes    Json     @default("{}") @map("attributes_json")
+  events        Json?    @map("events_json")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@unique([projectId, traceId, spanId])
+  @@index([projectId, startTime])
+  @@index([projectId, traceId])
+  @@index([projectId, serviceName])
+  @@map("trace_spans")
+}
+
+model CodeEvidence {
+  id             String   @id @default(uuid())
+  projectId      String   @map("project_id")
+  project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  repo           String
+  commitSha      String   @map("commit_sha")
+  filePath       String   @map("file_path")
+  contentHash    String   @map("content_hash")
+  chunkIndex     Int      @map("chunk_index")
+  startLine      Int      @map("start_line")
+  endLine        Int      @map("end_line")
+  content        String   @db.Text
+  embeddingModel String   @map("embedding_model")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([projectId, commitSha, filePath, chunkIndex])
+  @@index([projectId])
+  @@index([projectId, commitSha])
+  @@index([projectId, filePath])
+  @@map("code_evidence")
+}
+
+model IngestionJob {
+  id               String    @id @default(uuid())
+  projectId        String    @map("project_id")
+  project          Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  repo             String
+  commitSha        String    @map("commit_sha")
+  commitTime       DateTime? @map("commit_time")
+  commitAuthor     String?   @map("commit_author")
+  changedFilesJson Json?     @map("changed_files_json")
+  environment      String?
+  status           String    @default("pending") // pending | running | completed | failed
+  filesProcessed   Int       @default(0) @map("files_processed")
+  chunksCreated    Int       @default(0) @map("chunks_created")
+  error            String?   @db.Text
+  startedAt        DateTime? @map("started_at")
+  completedAt      DateTime? @map("completed_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  @@index([projectId])
+  @@index([projectId, commitSha])
+  @@index([projectId, createdAt])
+  @@map("ingestion_jobs")
+}
+
+model AnalysisJob {
+  id                        String    @id @default(uuid())
+  incidentId                String    @map("incident_id")
+  incident                  Incident  @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  projectId                 String    @map("project_id")
+  project                   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status                    String    @default("pending") // pending | running | completed | failed
+  summary                   String?   @db.Text
+  rootCause                 String?   @map("root_cause") @db.Text
+  supportLevel              String?   @map("support_level")
+  alternativeHypothesesJson Json?     @map("alternative_hypotheses_json")
+  suggestedFix              String?   @map("suggested_fix") @db.Text
+  validationStepsJson       Json?     @map("validation_steps_json")
+  patchDiff                 String?   @map("patch_diff") @db.Text
+  uncertainty               String?   @db.Text
+  evidenceRefsJson          Json?     @map("evidence_refs_json")
+  modelVersion              String?   @map("model_version")
+  rankingVersion            String?   @map("ranking_version")
+  patchValidationStatus     String?   @default("Not run") @map("patch_validation_status")
+  isRootCauseConfirmed      Boolean?  @default(false) @map("is_root_cause_confirmed")
+  manifestId                String?   @map("manifest_id")
+  manifestJson              Json?     @map("manifest_json")
+  error                     String?   @db.Text
+  feedbackJson              Json?     @map("feedback_json")
+  createdAt                 DateTime  @default(now()) @map("created_at")
+  completedAt               DateTime? @map("completed_at")
+
+  @@index([incidentId])
+  @@index([projectId])
+  @@index([incidentId, createdAt])
+  @@map("analysis_jobs")
 }

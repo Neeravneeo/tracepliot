@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { getRepository } from "../db";
+import { getRepository, isDatabaseUnavailableError } from "../db";
 import { hashPassword, verifyPassword, signUserToken } from "../crypto";
 import { isAuthPaused } from "../middleware/auth";
 
@@ -39,18 +39,28 @@ export async function registerHandler(req: Request, res: Response): Promise<void
     }
   }
 
-  const repo = getRepository();
-  const existing = await repo.findUserByEmail(email);
-  if (existing) {
-    res.status(409).json({ error: "Conflict", message: "Email is already registered." });
-    return;
+  try {
+    const repo = getRepository();
+    const existing = await repo.findUserByEmail(email);
+    if (existing) {
+      res.status(409).json({ error: "Conflict", message: "Email is already registered." });
+      return;
+    }
+
+    const passwordHash = hashPassword(password);
+    const user = await repo.createUser(email, passwordHash);
+
+    const token = signUserToken(user.id);
+    res.status(201).json({ token, user: { id: user.id, email: user.email } });
+  } catch (err: unknown) {
+    const safeMsg = err instanceof Error ? err.message.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "postgresql://[REDACTED]") : "Unknown error";
+    console.error("[Auth] Failed to register user:", safeMsg);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to register user." });
   }
-
-  const passwordHash = hashPassword(password);
-  const user = await repo.createUser(email, passwordHash);
-
-  const token = signUserToken(user.id);
-  res.status(201).json({ token, user: { id: user.id, email: user.email } });
 }
 
 export async function loginHandler(req: Request, res: Response): Promise<void> {
@@ -80,15 +90,25 @@ export async function loginHandler(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const repo = getRepository();
-  const user = await repo.findUserByEmail(email);
-  if (!user || !verifyPassword(password, user.passwordHash)) {
-    res.status(401).json({ error: "Unauthorized", message: "Invalid email or password." });
-    return;
-  }
+  try {
+    const repo = getRepository();
+    const user = await repo.findUserByEmail(email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: "Unauthorized", message: "Invalid email or password." });
+      return;
+    }
 
-  const token = signUserToken(user.id);
-  res.status(200).json({ token, user: { id: user.id, email: user.email } });
+    const token = signUserToken(user.id);
+    res.status(200).json({ token, user: { id: user.id, email: user.email } });
+  } catch (err: unknown) {
+    const safeMsg = err instanceof Error ? err.message.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "postgresql://[REDACTED]") : "Unknown error";
+    console.error("[Auth] Failed to login user:", safeMsg);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ error: "ServiceUnavailable", message: "Database dependency is unavailable." });
+      return;
+    }
+    res.status(500).json({ error: "InternalServerError", message: "Failed to authenticate user." });
+  }
 }
 
 export function logoutHandler(req: Request, res: Response): void {

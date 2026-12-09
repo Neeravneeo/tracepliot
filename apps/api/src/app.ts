@@ -72,6 +72,7 @@ import {
   convertFindingToBugHandler
 } from "./controllers/website-scanner.controller";
 import { checkQdrantConnectivity } from "./qdrant";
+import { checkDatabaseReadiness, isDatabaseUnavailableError } from "./db";
 import { isAuthPaused } from "./middleware/auth";
 import { createRateLimiter } from "./middleware/rate-limit";
 
@@ -95,12 +96,17 @@ export function createApp(): Express {
     next();
   });
 
-  // Health check endpoint (public)
+  // Health check endpoint (public liveness)
   app.get("/health", async (req, res) => {
-    const qdrantStatus = await checkQdrantConnectivity();
+    const [dbStatus, qdrantStatus] = await Promise.all([
+      checkDatabaseReadiness(),
+      checkQdrantConnectivity()
+    ]);
     res.json({
       status: "ok",
       timestamp: new Date().toISOString(),
+      database: dbStatus.status,
+      databaseMode: dbStatus.mode,
       qdrant: qdrantStatus,
       authPaused: isAuthPaused()
     });
@@ -108,10 +114,29 @@ export function createApp(): Express {
 
   // Readiness probe endpoint (public) (P4-B03)
   app.get("/health/readiness", async (req, res) => {
-    const qdrantStatus = await checkQdrantConnectivity();
-    res.json({
+    const [dbStatus, qdrantStatus] = await Promise.all([
+      checkDatabaseReadiness(),
+      checkQdrantConnectivity()
+    ]);
+
+    if (!dbStatus.ready) {
+      res.status(503).json({
+        status: "not_ready",
+        database: dbStatus.status,
+        databaseMode: dbStatus.mode,
+        message: dbStatus.message,
+        qdrant: qdrantStatus,
+        version: "2.2.0",
+        uptime: process.uptime()
+      });
+      return;
+    }
+
+    res.status(200).json({
       status: "ready",
-      database: "connected",
+      database: dbStatus.status,
+      databaseMode: dbStatus.mode,
+      message: dbStatus.message,
       qdrant: qdrantStatus,
       version: "2.2.0",
       uptime: process.uptime()
@@ -275,6 +300,25 @@ export function createApp(): Express {
     res.status(404).json({
       error: "NotFound",
       message: `Route '${req.method} ${req.path}' not found.`
+    });
+  });
+
+  // Global error handler for meaningful database/internal responses
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({
+        error: "ServiceUnavailable",
+        message: "Database dependency is temporarily unavailable."
+      });
+      return;
+    }
+    console.error("[API] Unhandled route error:", err);
+    res.status(500).json({
+      error: "InternalServerError",
+      message: "An unexpected server error occurred."
     });
   });
 
